@@ -6,7 +6,6 @@ import co.electriccoin.lightwallet.client.internal.OhttpDebugFlags
 import co.electriccoin.lightwallet.client.internal.OhttpEndpoints
 import co.electriccoin.lightwallet.client.internal.OhttpTransport
 import co.electriccoin.lightwallet.client.internal.RecordingSender
-import co.electriccoin.lightwallet.client.internal.isOhttpProxyAllowedHost
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -15,7 +14,6 @@ import org.junit.Assume.assumeFalse
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
-import java.io.File
 
 @Suppress("ktlint:standard:max-line-length", "ktlint:standard:chain-method-continuation")
 class OhttpHttpClientTest {
@@ -123,34 +121,39 @@ class OhttpHttpClientTest {
     }
 
     @Test
-    fun `isOhttpProxyAllowedHost matches exact hosts only`() {
-        assertTrue(isOhttpProxyAllowedHost("prod.vote-chain-primary.valargroup.org"))
-        assertTrue(isOhttpProxyAllowedHost("voting.valargroup.dev"))
-        assertTrue(isOhttpProxyAllowedHost("near.zodl.com"))
-        assertFalse(isOhttpProxyAllowedHost("valargroup.org"))
-        assertFalse(isOhttpProxyAllowedHost("valargroup.dev"))
-        assertFalse(isOhttpProxyAllowedHost("chaindefuser.com"))
-        assertFalse(isOhttpProxyAllowedHost("x.prod.vote-chain-primary.valargroup.org"))
-        assertFalse(isOhttpProxyAllowedHost("evil-voting.valargroup.dev"))
+    fun `canHandle matches the hosts the gateway carries exactly and case-insensitively`() {
+        val client = client()
+        assertTrue(client.canHandle("https://PROD.VOTE-CHAIN-PRIMARY.VALARGROUP.ORG/path"))
+        assertTrue(client.canHandle("https://Voting.ValarGroup.Dev/path"))
+        assertFalse(client.canHandle("https://valargroup.org/path"))
+        assertFalse(client.canHandle("https://valargroup.dev/path"))
+        assertFalse(client.canHandle("https://chaindefuser.com/path"))
+        assertFalse(client.canHandle("https://x.prod.vote-chain-primary.valargroup.org/path"))
+        assertFalse(client.canHandle("https://evil-voting.valargroup.dev/path"))
     }
 
     @Test
-    fun `every vote and PIR host of the Rust voting route is allowed`() {
-        val routeSource = File("../backend-lib/src/main/rust/voting/route.rs").readText()
-        val voteHostList =
-            routeSource
-                .substringAfter("const OHTTP_VOTE_HOSTS: &[&str] = &[")
-                .substringBefore("];")
-        val voteHosts = Regex("\"([^\"]+)\"").findAll(voteHostList).map { it.groupValues[1] }.toList()
-
-        assertTrue(voteHosts.isNotEmpty())
-        assertEquals(emptyList<String>(), voteHosts.filterNot { isOhttpProxyAllowedHost(it) })
+    fun `canHandle refuses the forms execute refuses for a carried host`() {
+        val client = client()
+        assertTrue(client.canHandle("https://zvote.zfnd.org:443/path"))
+        assertFalse(client.canHandle("http://zvote.zfnd.org/path"))
+        assertFalse(client.canHandle("https://zvote.zfnd.org:8443/path"))
+        assertTrue(client.canHandle("https://near.zodl.com/v0/tokens"))
     }
 
     @Test
-    fun `isOhttpProxyAllowedHost is case-insensitive`() {
-        assertTrue(isOhttpProxyAllowedHost("PROD.VOTE-CHAIN-PRIMARY.VALARGROUP.ORG"))
-        assertTrue(isOhttpProxyAllowedHost("Voting.ValarGroup.Dev"))
+    fun `canHandle follows the list the gateway published, not a compiled copy`() {
+        val client = client()
+        assertTrue(client.canHandle("https://zvote.zfnd.org/path"))
+        codec.carriedHosts.clear()
+        codec.carriedHosts.add("new-vote.example.org")
+        assertFalse(client.canHandle("https://zvote.zfnd.org/path"))
+        assertTrue(client.canHandle("https://new-vote.example.org/path"))
+        // A fixed destination does not depend on the list.
+        assertTrue(client.canHandle("https://near.zodl.com/v0/tokens"))
+        assertTrue(
+            client.canHandle("https://raw.githubusercontent.com/valargroup/token-holder-voting-config/main/c.json"),
+        )
     }
 
     @Test
@@ -271,8 +274,8 @@ class OhttpHttpClientTest {
     fun `a testnet client seals to the testnet gateway through the testnet relay`() {
         val cases =
             listOf(
-                Triple(false, "ohttp-gateway.example", "https://relay-prod.zodl.com/relay"),
-                Triple(true, "ohttp-gateway-testnet.example", "https://relay-dev.zodl.com/relay"),
+                Triple(false, "ohttp-gateway.example", "https://relay-mainnet.example/relay"),
+                Triple(true, "ohttp-gateway-testnet.example", "https://relay-testnet.example/relay"),
             )
         for ((testnet, gateway, relay) in cases) {
             val codec = FakeOhttpCodec()

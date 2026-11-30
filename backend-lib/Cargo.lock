@@ -8585,7 +8585,7 @@ dependencies = [
 
 [[package]]
 name = "zcash-android-wallet-sdk"
-version = "8.1.1"
+version = "8.2.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -8599,6 +8599,7 @@ dependencies = [
  "ff 0.14.0",
  "fs-mistrust",
  "futures-util",
+ "halo2_poseidon",
  "hex",
  "http",
  "http-body-util",
@@ -9160,9 +9161,9 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zodl-ohttp-client"
-version = "1.0.1"
+version = "2.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "012209d071157159ec851ffd98f1a1494459090359edf7c325e63b509abfe522"
+checksum = "a209a451c64dec273a4ac9554703a65bb6ea3a576d463225e33574dcc5e1ee8e"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -9175,13 +9176,15 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.20",
+ "url",
  "zeroize",
 ]
 
 [[package]]
 name = "zodl-slipstream"
-version = "0.6.0"
-source = "git+https://github.com/zodl-inc/slipstream?rev=80f95741896543a22262182ab37a5a05d484d2e7#80f95741896543a22262182ab37a5a05d484d2e7"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0f6099b372517ca2d2021ddb51ab708b174207023333b52e6fbfc139ce2909c"
 dependencies = [
  "arti-client",
  "bytes",

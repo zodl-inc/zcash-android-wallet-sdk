@@ -14,8 +14,9 @@ import java.security.MessageDigest
 
 /**
  * The Orchard to Ironwood migration transactions of one wallet ([namespace], as
- * [PendingSubmitPlanStore.namespaceFor] names it), which are never reported as rejected: they are
- * resubmitted until they expire, as they always have been.
+ * [PendingSubmitPlanStore.namespaceFor] names it), which are never reported as rejected. The legacy engine
+ * resubmits them until they expire; the Slipstream engine's background resubmission leaves them to the
+ * migration broadcaster, which sends each of them once.
  *
  * Each mark is keyed by transaction id and persisted, so it survives serializing and reparsing a
  * [Proposal] or [Pczt] and a restart. Every migration entry point records it:

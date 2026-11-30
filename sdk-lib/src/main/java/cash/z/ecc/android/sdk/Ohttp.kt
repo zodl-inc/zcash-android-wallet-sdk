@@ -79,6 +79,16 @@ object Ohttp {
     @JvmStatic
     fun isOn(isTestnet: Boolean): Boolean = configuration?.forNetwork(isTestnet) != null
 
+    /**
+     * For a diagnostics screen: the id of the relay weights block that sets the relays' shares of
+     * testnet ([isTestnet] true) or mainnet now, or an empty string for the app's own (equal) shares
+     * (no relay weights key configured, no valid block received yet, or OHTTP off). Empty too while the
+     * native library is not loaded.
+     */
+    @JvmStatic
+    fun relayWeightsBlockId(isTestnet: Boolean): String =
+        if (RustBackend.isLoaded) RustOhttpTool.relayWeightsBlockIdNative(isTestnet) else ""
+
     private fun installNative(configuration: OhttpConfiguration?) {
         val mainnet = configuration?.mainnet
         val testnet = configuration?.testnet
@@ -91,6 +101,8 @@ object Ohttp {
             testnetRelayUrl = testnet?.relayUrl,
             testnetKeysDnsName = testnet?.keysDnsName,
             testnetSigningPublicKey = testnet?.signingPublicKey,
+            mainnetRelayWeightsPublicKey = mainnet?.relayWeightsPublicKey,
+            testnetRelayWeightsPublicKey = testnet?.relayWeightsPublicKey,
         )
     }
 

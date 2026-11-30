@@ -1666,11 +1666,23 @@ class SlipstreamSynchronizer internal constructor(
      * R24: on-demand only - the engine performs in-pass enhancement itself; this is the explicit,
      * app-triggered path. A no-op once [close] has already run - post-close lifecycle calls are
      * no-ops.
+     *
+     * A transaction whose raw bytes are already stored (one this wallet created or broadcast) is
+     * decrypted from those bytes, with no network request. Only a transaction known by its id alone
+     * is fetched from the server. A post-send lookup of the exact txid would otherwise go over the
+     * app-wide Tor setting, and for a migration transfer sent over the migration's own Tor choice it
+     * would give the server the user's IP next to that transfer.
      */
     override fun enhanceTransaction(txId: TransactionId) {
         if (closed.get()) return
         launchGuarded("enhanceTransaction") {
             if (!awaitPrepared()) return@launchGuarded
+            val storedRaw = transactionReader.findRawTransaction(txId.value)
+            if (storedRaw != null) {
+                backend.decryptAndStoreTransaction(storedRaw.byteArray, minedHeight = null)
+                engine.notifyTxChange()
+                return@launchGuarded
+            }
             val serviceMode = sdkFlags ifTor ServiceMode.Group("enhance-${txId.txIdString()}")
             when (val response = walletClient.fetchTransaction(txId.value.byteArray, serviceMode)) {
                 is Response.Success -> {

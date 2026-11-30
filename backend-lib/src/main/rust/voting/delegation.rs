@@ -27,7 +27,7 @@ fn connect_pir_client(
     network: voting::types::Network,
 ) -> anyhow::Result<voting::PirClientBlocking> {
     // Thread is_custom_server from caller so custom voting config PIR endpoints
-    // (not in OHTTP_VOTE_HOSTS) route to Direct when Tor OFF, not fail closed.
+    // (not carried by the gateway's host list) route to Direct when Tor OFF, not fail closed.
     let route = super::round_session::resolve_session_route(
         tor_runtime,
         is_custom_server,

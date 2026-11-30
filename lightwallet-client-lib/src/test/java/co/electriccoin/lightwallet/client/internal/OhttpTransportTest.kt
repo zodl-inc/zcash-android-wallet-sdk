@@ -24,8 +24,8 @@ import kotlin.test.assertFailsWith
 
 /**
  * The transport around the native OHTTP core, with a fake [co.electriccoin.lightwallet.client.OhttpCodec]
- * and sender: the key cache, the signed config fetch, the one sealing per attempt, the retry on a
- * rejected key and the handling of the native opener on every exit path.
+ * and sender: the key cache, the signed config fetch, the one sealing per attempt, the key dropped (and
+ * the request not sent again) on a rejected key and the handling of the native opener on every exit path.
  */
 class OhttpTransportTest {
     @get:Rule
@@ -69,7 +69,7 @@ class OhttpTransportTest {
         assertEquals(listOf("https://relay.test/relay"), codec.signedConfigUrls)
         assertEquals(1, sender.getCalls.size)
         assertEquals("https://relay.test/ohttp-configs/signed", sender.getCalls[0].first)
-        assertEquals(FakeOhttpCodec.PROFILE.keyFetchHeaders + FIXED_GET_HEADERS, sender.getCalls[0].second)
+        assertEquals(FakeOhttpCodec.PROFILE.keyFetchHeaders, sender.getCalls[0].second)
         assertEquals(0, sender.postCalls.size)
         val (host, json, _) = codec.verified.single()
         assertEquals("ohttp-gateway-testnet.example", host)
@@ -193,8 +193,16 @@ class OhttpTransportTest {
         runBlocking { transport(codec).keyConfig() }
 
         val (relayGet, dohGet) = sender.getCalls.map { it.second }
-        assertEquals(listOf("Accept" to "application/json") + FIXED_GET_HEADERS, relayGet)
-        assertEquals(listOf("Accept" to "application/dns-json") + FIXED_GET_HEADERS, dohGet)
+        assertEquals(FakeOhttpCodec.PROFILE.keyFetchHeaders, relayGet)
+        assertEquals(
+            listOf(
+                "Accept" to "application/dns-json",
+                "Accept-Encoding" to "identity",
+                "Accept-Language" to "en",
+                "User-Agent" to "zodl-ohttp/1",
+            ),
+            dohGet
+        )
     }
 
     @Test
@@ -297,7 +305,7 @@ class OhttpTransportTest {
         val (url, body, headers) = sender.postCalls.single()
         assertEquals("https://relay.test/relay", url)
         assertArrayEquals(codec.sealedBodies.single(), body)
-        assertEquals(FakeOhttpCodec.PROFILE.postHeaders + FIXED_USER_AGENT, headers)
+        assertEquals(FakeOhttpCodec.PROFILE.postHeaders, headers)
         val completion = codec.completed.single()
         assertEquals(200, completion.outerStatus)
         assertEquals(0, completion.attempt)
@@ -357,54 +365,101 @@ class OhttpTransportTest {
         )
 
     @Test
-    fun `a rejected key refetches the config and seals the request afresh for the retry`() {
+    fun `an outer 400 drops the cached key and fails the call without sending it again`() {
         queueSignedConfigs(2)
-        sender.queuePost { throw OhttpException("Relay/gateway returned HTTP 400", 400) }
+        val rejected = OhttpException("Relay/gateway returned HTTP 400", 400)
+        sender.queuePost { throw rejected }
         sender.queuePost { "relay answer".toByteArray() }
+        val transport = transport()
 
-        val response = runBlocking { transport().roundTrip(request, timeoutMs = 5_000) }
+        val thrown = assertFailsWith<OhttpException> { runBlocking { transport.roundTrip(request, timeoutMs = 5_000) } }
 
-        assertSame(codec.answer, response)
-        assertEquals("the key config is fetched, then refetched", 2, sender.getCalls.size)
-        assertEquals("every attempt is sealed", 2, codec.sealedBodies.size)
-        assertNotEquals(
-            "a ciphertext must never be posted twice",
-            String(codec.sealedBodies[0]),
-            String(codec.sealedBodies[1]),
-        )
-        assertEquals(codec.sealedBodies.map { String(it) }, sender.postCalls.map { String(it.second) })
-        assertEquals(listOf(400, 200), codec.completed.map { it.outerStatus })
-        assertEquals(listOf(0, 1), codec.completed.map { it.attempt })
+        assertSame(rejected, thrown)
+        assertEquals("the request is never posted twice", 1, sender.postCalls.size)
+        assertEquals("no refetch for this call", 1, sender.getCalls.size)
+        assertEquals(listOf(400), codec.completed.map { it.outerStatus })
+        assertEquals(listOf(0), codec.completed.map { it.attempt })
         assertTrue(codec.liveOpeners.isEmpty())
         assertTrue(codec.freed.isEmpty())
+
+        // The next call fetches the key configuration afresh and seals to it.
+        val response = runBlocking { transport.roundTrip(request, timeoutMs = 5_000) }
+
+        assertSame(codec.answer, response)
+        assertEquals(2, sender.getCalls.size)
+        assertEquals(2, sender.postCalls.size)
+        assertNotEquals(String(codec.sealedBodies[0]), String(codec.sealedBodies[1]))
     }
 
     @Test
-    fun `a 422 is retried whatever its body says`() {
+    fun `a 422 is not sent again either, whatever its body says`() {
         queueSignedConfigs(2)
         sender.queuePost { throw OhttpException("Relay/gateway returned HTTP 422: unrelated", 422) }
+
+        val transport = transport()
+        val thrown = assertFailsWith<OhttpException> { runBlocking { transport.roundTrip(request, timeoutMs = 5_000) } }
+
+        assertEquals(422, thrown.httpStatus)
+        assertEquals(1, sender.postCalls.size)
+        assertEquals(1, sender.getCalls.size)
+        // The key was dropped: the next call fetches it before posting.
         sender.queuePost { "relay answer".toByteArray() }
-
-        runBlocking { transport().roundTrip(request, timeoutMs = 5_000) }
-
-        assertEquals(2, sender.postCalls.size)
+        runBlocking { transport.roundTrip(request, timeoutMs = 5_000) }
         assertEquals(2, sender.getCalls.size)
     }
 
     @Test
-    fun `a second rejection is final and quotes the relay's own error`() {
-        queueSignedConfigs(2)
-        sender.queuePost { throw OhttpException("first", 400) }
-        val second = OhttpException("Relay/gateway returned HTTP 400: again", 400)
-        sender.queuePost { throw second }
+    fun `an outer 400 on a streamed call drops the key and is thrown without a second post`() {
+        queueSignedConfigs()
+        val rejected = OhttpException("Relay/gateway returned HTTP 400", 400)
+        sender.queuePost { throw rejected }
+        val sink = RecordingSink()
 
         val thrown =
-            assertFailsWith<OhttpException> { runBlocking { transport().roundTrip(request, timeoutMs = 5_000) } }
+            assertFailsWith<OhttpException> { runBlocking { transport().stream(request, timeoutMs = 5_000, sink) } }
 
-        assertSame(second, thrown)
-        assertEquals(2, sender.postCalls.size)
-        assertEquals("a key is refetched once at most", 2, sender.getCalls.size)
-        assertTrue("both openers are spent", codec.liveOpeners.isEmpty())
+        assertSame(rejected, thrown)
+        assertEquals(1, sender.postCalls.size)
+        assertEquals(listOf(0), codec.completed.map { it.attempt })
+        assertTrue(codec.liveOpeners.isEmpty())
+    }
+
+    @Test
+    fun `a 400 keeps a key another request fetched meanwhile`() {
+        val older = ByteArray(33) { 7 }
+        queueSignedConfigs()
+        val transport = transport(initialKey = older)
+        sender.queuePost {
+            // Another call replaced the key while this one was in flight.
+            runBlocking { transport.keyConfig(forceRefresh = true) }
+            throw OhttpException("Relay/gateway returned HTTP 400", 400)
+        }
+
+        assertFailsWith<OhttpException> { runBlocking { transport.roundTrip(request, timeoutMs = 5_000) } }
+
+        // The newer key is kept: no further fetch.
+        val key = runBlocking { transport.keyConfig() }
+        assertArrayEquals(FakeOhttpCodec.KEY, key)
+        assertEquals(1, sender.getCalls.size)
+    }
+
+    @Test
+    fun `a 400 under a profile that keeps the key until its replacement still refetches for the next call`() {
+        val keeping = FakeOhttpCodec(profile = profile(dropBeforeRefetch = false))
+        queueSignedConfigs()
+        sender.queuePost { throw OhttpException("Relay/gateway returned HTTP 400", 400) }
+        sender.queueGet { throw OhttpException("relay down") }
+        queueSignedConfigs()
+        val transport = transport(keeping)
+
+        runBlocking {
+            assertFailsWith<OhttpException> { transport.roundTrip(request, timeoutMs = 5_000) }
+            assertFailsWith<OhttpException> { transport.keyConfig() }
+            transport.keyConfig()
+            transport.keyConfig()
+        }
+
+        assertEquals("fetched, refetch failed, refetched, then cached", 3, sender.getCalls.size)
     }
 
     @Test
@@ -741,10 +796,5 @@ class OhttpTransportTest {
             traceOnKeyFetch = it.traceOnKeyFetch,
             bodyWindow = it.bodyWindow,
         )
-    }
-
-    private companion object {
-        val FIXED_USER_AGENT = listOf("User-Agent" to "zodl-ohttp/1")
-        val FIXED_GET_HEADERS = listOf("Accept-Encoding" to "identity") + FIXED_USER_AGENT
     }
 }

@@ -6,19 +6,24 @@ import cash.z.ecc.android.sdk.internal.model.JniOhttpOutcome
 import cash.z.ecc.android.sdk.internal.model.JniOhttpProfile
 import cash.z.ecc.android.sdk.internal.model.JniOhttpSealed
 import cash.z.ecc.android.sdk.internal.model.JniOhttpStreamEvents
+import cash.z.ecc.android.sdk.internal.model.JniRelayChoice
 import co.electriccoin.lightwallet.client.KeyConfigVerificationFailedException
 import co.electriccoin.lightwallet.client.OhttpCodec
 import co.electriccoin.lightwallet.client.OhttpCodecRequest
 import co.electriccoin.lightwallet.client.OhttpCodecResponse
 import co.electriccoin.lightwallet.client.OhttpCompletion
 import co.electriccoin.lightwallet.client.OhttpException
+import co.electriccoin.lightwallet.client.OhttpHostListRefresh
+import co.electriccoin.lightwallet.client.OhttpHostListRefreshOutcome
 import co.electriccoin.lightwallet.client.OhttpInternalException
 import co.electriccoin.lightwallet.client.OhttpProfileInfo
+import co.electriccoin.lightwallet.client.OhttpRelayChoice
 import co.electriccoin.lightwallet.client.OhttpRequestTooLargeException
 import co.electriccoin.lightwallet.client.OhttpResponseDecoder
 import co.electriccoin.lightwallet.client.OhttpResponseEvents
 import co.electriccoin.lightwallet.client.OhttpResponseHead
 import co.electriccoin.lightwallet.client.OhttpResponseOpener
+import co.electriccoin.lightwallet.client.OhttpResponseTooLargeException
 import co.electriccoin.lightwallet.client.OhttpSealedRequest
 import co.electriccoin.lightwallet.client.OhttpVerifiedKey
 import java.util.concurrent.atomic.AtomicLong
@@ -116,12 +121,111 @@ class RustOhttpTool private constructor() : OhttpCodec {
 
     override fun relayUrlFor(gatewayHost: String): String? = nativeRelayUrlFor(gatewayHost)
 
+    override fun relaysFor(gatewayHost: String): List<String> = nativeRelaysFor(gatewayHost).toList()
+
+    override fun chooseRelayFor(gatewayHost: String): String? = nativeChooseRelayFor(gatewayHost)
+
+    override fun chooseRelayWhere(
+        gatewayHost: String,
+        ineligible: Set<String>,
+    ): OhttpRelayChoice? =
+        nativeChooseRelayForWhere(gatewayHost, ineligible.toTypedArray())
+            // The same 64 bits, passed back unchanged with the report.
+            ?.let { OhttpRelayChoice(it.url, it.probe.toULong()) }
+
+    override fun noteRelayAnswered(
+        relayUrl: String,
+        probe: ULong,
+    ) = nativeRelayNoteAnswered(relayUrl, probe.toLong())
+
+    override fun relayStatusAnswered(status: Int): Boolean = nativeRelayStatusAnswered(status)
+
+    override fun noteRelayFailure(
+        relayUrl: String,
+        sentNanosAgo: Long,
+        probe: ULong,
+    ) = nativeRelayNoteFailure(relayUrl, sentNanosAgo, probe.toLong())
+
+    override fun noteRelaySuccess(
+        relayUrl: String,
+        sentNanosAgo: Long,
+        probe: ULong,
+    ) = nativeRelayNoteSuccess(relayUrl, sentNanosAgo, probe.toLong())
+
+    override fun relayStatusFailsOver(status: Int): Boolean = nativeRelayStatusFailsOver(status)
+
     override fun noteRelayBackoff(
         relayUrl: String,
         delayMs: Long,
     ) = nativeRelayBackoffNote(relayUrl, delayMs)
 
     override fun relayBackoffRemainingMs(relayUrl: String): Long = nativeRelayBackoffRemainingMs(relayUrl)
+
+    override fun thirdPartyCarriedAuthority(
+        testnet: Boolean,
+        host: String,
+    ): String? = nativeThirdPartyCarriedAuthority(testnet, host)
+
+    override fun thirdPartyRefreshBeforeRefusing(testnet: Boolean): Boolean =
+        nativeThirdPartyRefreshBeforeRefusing(testnet)
+
+    override fun thirdPartyIsRefreshing(testnet: Boolean): Boolean = nativeThirdPartyIsRefreshing(testnet)
+
+    override fun thirdPartyNoteAnswer(
+        testnet: Boolean,
+        host: String,
+        status: Int,
+        body: ByteArray,
+    ): Boolean = nativeThirdPartyNoteAnswer(testnet, host, status, body)
+
+    override fun thirdPartyBeginRefresh(testnet: Boolean): OhttpHostListRefresh? {
+        val handle = nativeThirdPartyBeginRefresh(testnet)
+        if (handle == 0L) return null
+        return try {
+            HostListRefreshImpl(
+                handle = handle,
+                authority = checkNotNull(nativeThirdPartyRefreshAuthority(handle)),
+                path = checkNotNull(nativeThirdPartyRefreshPath(handle)),
+                ifNoneMatch = nativeThirdPartyRefreshIfNoneMatch(handle),
+            )
+        } catch (
+            @Suppress("TooGenericExceptionCaught") e: Throwable
+        ) {
+            // The handle never reached a caller: free it, which fails its refresh.
+            nativeThirdPartyFreeRefresh(handle)
+            throw e
+        }
+    }
+
+    /**
+     * Implementation of [OhttpHostListRefresh] wrapping a native handle. The handle is swapped for 0 before
+     * it is used, so it is ended or freed exactly once.
+     */
+    private class HostListRefreshImpl(
+        handle: Long,
+        override val authority: String,
+        override val path: String,
+        override val ifNoneMatch: String?,
+    ) : OhttpHostListRefresh {
+        private val handle = AtomicLong(handle)
+
+        override fun finish(
+            status: Int,
+            body: ByteArray,
+        ): OhttpHostListRefreshOutcome = outcome(nativeThirdPartyFinishRefresh(handle.getAndSet(0), status, body))
+
+        override fun fail(): OhttpHostListRefreshOutcome = outcome(nativeThirdPartyFailRefresh(handle.getAndSet(0)))
+
+        override fun close() = nativeThirdPartyFreeRefresh(handle.getAndSet(0))
+
+        private fun outcome(code: Int): OhttpHostListRefreshOutcome =
+            when (code) {
+                REFRESH_UPDATED -> OhttpHostListRefreshOutcome.UPDATED
+                REFRESH_NOT_MODIFIED -> OhttpHostListRefreshOutcome.NOT_MODIFIED
+                REFRESH_KEPT -> OhttpHostListRefreshOutcome.KEPT
+                else -> OhttpHostListRefreshOutcome.UNCHANGED
+            }
+    }
 
     override fun signedConfigUrl(relayUrl: String): String =
         translating { Companion.signedConfigUrl(PROFILE_ANDROID, relayUrl) }
@@ -237,6 +341,11 @@ class RustOhttpTool private constructor() : OhttpCodec {
     companion object {
         private const val PROFILE_ANDROID = 1
 
+        // Mirrors the codes of `nativeThirdPartyFinishRefresh` in ohttp_hosts.rs; any other is "unchanged".
+        private const val REFRESH_UPDATED = 0
+        private const val REFRESH_NOT_MODIFIED = 1
+        private const val REFRESH_KEPT = 2
+
         // Mirrors `OUTCOME_*` in ohttp.rs.
         private const val OUTCOME_RESPONSE = 0
         private const val OUTCOME_REFETCH_KEY_CONFIG = 1
@@ -278,24 +387,36 @@ class RustOhttpTool private constructor() : OhttpCodec {
             testnetRelayUrl: String?,
             testnetKeysDnsName: String?,
             testnetSigningPublicKey: String?,
+            mainnetRelayWeightsPublicKey: String? = null,
+            testnetRelayWeightsPublicKey: String? = null,
         ) {
             nativeConfigure(
                 mainnetGatewayHost,
                 mainnetRelayUrl,
                 mainnetKeysDnsName,
                 mainnetSigningPublicKey,
+                mainnetRelayWeightsPublicKey,
                 testnetGatewayHost,
                 testnetRelayUrl,
                 testnetKeysDnsName,
                 testnetSigningPublicKey,
+                testnetRelayWeightsPublicKey,
             )
         }
+
+        /**
+         * The id of the relay weights block in force for testnet ([isTestnet] true) or mainnet, for a
+         * diagnostics screen; empty when the relays have the app's own shares (no relay weights key, no
+         * valid block held, or OHTTP off for the network). The library must be loaded.
+         */
+        fun relayWeightsBlockIdNative(isTestnet: Boolean): String = nativeRelayWeightsBlockId(isTestnet)
 
         /**
          * Maps a failure of the native core to the exceptions of the [OhttpCodec] contract: a rejected
          * key configuration is a [KeyConfigVerificationFailedException], an answer that does not open
          * (AEAD, chunk framing, Binary HTTP) an [OhttpInternalException], a request over the size cap
-         * ([sealing]) an [OhttpRequestTooLargeException], anything else an [OhttpException].
+         * ([sealing]) an [OhttpRequestTooLargeException], an answer over it an [OhttpResponseTooLargeException],
+         * anything else an [OhttpException].
          */
         internal fun mapFailure(
             e: JniOhttpException,
@@ -305,6 +426,7 @@ class RustOhttpTool private constructor() : OhttpCodec {
                 e.kind == KIND_KEY_CONFIG -> KeyConfigVerificationFailedException(e.message.orEmpty(), e)
                 e.kind in ANSWER_DOES_NOT_OPEN -> OhttpInternalException(e.message.orEmpty(), e)
                 sealing && e.kind == KIND_TOO_LARGE -> OhttpRequestTooLargeException(e.message.orEmpty(), e)
+                e.kind == KIND_TOO_LARGE -> OhttpResponseTooLargeException(e.message.orEmpty(), e)
                 else -> OhttpException(e.message.orEmpty(), cause = e)
             }
 
@@ -374,7 +496,8 @@ class RustOhttpTool private constructor() : OhttpCodec {
 
         /**
          * Installs the OHTTP configuration in the native library; a null gateway host turns OHTTP off
-         * for that network. Throws [IllegalArgumentException] or [IllegalStateException], see [configure].
+         * for that network, and a null or empty relay weights key means none. Throws
+         * [IllegalArgumentException] or [IllegalStateException], see [configure].
          */
         @JvmStatic
         @Suppress("LongParameterList")
@@ -383,11 +506,17 @@ class RustOhttpTool private constructor() : OhttpCodec {
             mainnetRelayUrl: String?,
             mainnetKeysDnsName: String?,
             mainnetSigningPublicKey: String?,
+            mainnetRelayWeightsPublicKey: String?,
             testnetGatewayHost: String?,
             testnetRelayUrl: String?,
             testnetKeysDnsName: String?,
             testnetSigningPublicKey: String?,
+            testnetRelayWeightsPublicKey: String?,
         )
+
+        /** The relay weights block id of the network, empty for the app's own shares; never null. */
+        @JvmStatic
+        private external fun nativeRelayWeightsBlockId(isTestnet: Boolean): String
 
         /**
          * Returns the relay URL for a given gateway host, or null if the host is not the gateway of a
@@ -397,6 +526,58 @@ class RustOhttpTool private constructor() : OhttpCodec {
         @JvmStatic
         private external fun nativeRelayUrlFor(gatewayHost: String): String?
 
+        /**
+         * The relays of the gateway [gatewayHost] in configuration order, the first being [nativeRelayUrlFor];
+         * empty when the host is not the gateway of a network the installed configuration turns on.
+         */
+        @JvmStatic
+        private external fun nativeRelaysFor(gatewayHost: String): Array<String>
+
+        /** The relay for one post to [gatewayHost] (a fresh choice per call with a relay list), or null. */
+        @JvmStatic
+        private external fun nativeChooseRelayFor(gatewayHost: String): String?
+
+        /**
+         * The relay for one post to [gatewayHost], passing over the relays of [ineligible], with the raw bits of
+         * its probe; null when no eligible relay can take the request now.
+         */
+        @JvmStatic
+        private external fun nativeChooseRelayForWhere(
+            gatewayHost: String,
+            ineligible: Array<String>,
+        ): JniRelayChoice?
+
+        /** Reports an outer status about the request itself for the post with the raw probe bits [probe]. */
+        @JvmStatic
+        private external fun nativeRelayNoteAnswered(
+            relayUrl: String,
+            probe: Long,
+        )
+
+        /** Whether an outer [status] is a refusal about the request itself (`relay_status_answered`). */
+        @JvmStatic
+        private external fun nativeRelayStatusAnswered(status: Int): Boolean
+
+        /** Reports a failure at the relay of the post sent [sentNanosAgo] ns ago through [relayUrl], with [probe]. */
+        @JvmStatic
+        private external fun nativeRelayNoteFailure(
+            relayUrl: String,
+            sentNanosAgo: Long,
+            probe: Long,
+        )
+
+        /** Reports that the answer to the post through [relayUrl] (sent [sentNanosAgo] ns ago, [probe]) completed. */
+        @JvmStatic
+        private external fun nativeRelayNoteSuccess(
+            relayUrl: String,
+            sentNanosAgo: Long,
+            probe: Long,
+        )
+
+        /** Whether an outer [status] counts as its relay's failure (`relay_status_fails_over`). */
+        @JvmStatic
+        private external fun nativeRelayStatusFailsOver(status: Int): Boolean
+
         @JvmStatic
         private external fun nativeRelayBackoffNote(
             relayUrl: String,
@@ -405,6 +586,56 @@ class RustOhttpTool private constructor() : OhttpCodec {
 
         @JvmStatic
         private external fun nativeRelayBackoffRemainingMs(relayUrl: String): Long
+
+        /** `:authority` a request for [host] is sent with when the gateway carries it, else null. */
+        @JvmStatic
+        private external fun nativeThirdPartyCarriedAuthority(
+            testnet: Boolean,
+            host: String,
+        ): String?
+
+        @JvmStatic
+        private external fun nativeThirdPartyRefreshBeforeRefusing(testnet: Boolean): Boolean
+
+        @JvmStatic
+        private external fun nativeThirdPartyIsRefreshing(testnet: Boolean): Boolean
+
+        @JvmStatic
+        private external fun nativeThirdPartyNoteAnswer(
+            testnet: Boolean,
+            host: String,
+            status: Int,
+            body: ByteArray,
+        ): Boolean
+
+        /** Handle of a refresh that began, or 0 when none is due. Ended by finish or fail, or freed. */
+        @JvmStatic
+        private external fun nativeThirdPartyBeginRefresh(testnet: Boolean): Long
+
+        @JvmStatic
+        private external fun nativeThirdPartyRefreshAuthority(refresh: Long): String?
+
+        @JvmStatic
+        private external fun nativeThirdPartyRefreshPath(refresh: Long): String?
+
+        @JvmStatic
+        private external fun nativeThirdPartyRefreshIfNoneMatch(refresh: Long): String?
+
+        /** Spends [refresh]: 0 replaced, 1 not modified, 2 kept, 3 unchanged. */
+        @JvmStatic
+        private external fun nativeThirdPartyFinishRefresh(
+            refresh: Long,
+            status: Int,
+            body: ByteArray,
+        ): Int
+
+        /** Spends [refresh] as failed: 2, or 3 when nothing was changed. */
+        @JvmStatic
+        private external fun nativeThirdPartyFailRefresh(refresh: Long): Int
+
+        /** Frees [refresh]; one that was not ended counts as failed. 0 is a no-op. */
+        @JvmStatic
+        private external fun nativeThirdPartyFreeRefresh(refresh: Long)
 
         @JvmStatic
         private external fun profileInfo(profile: Int): JniOhttpProfile

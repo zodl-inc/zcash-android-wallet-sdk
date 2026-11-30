@@ -69,6 +69,41 @@ class OhttpConfigurationTest {
     }
 
     @Test
+    fun theRelayWeightsKeyIsOptionalAndNormalized() {
+        // No key by default: equal to a configuration with an empty one.
+        assertEquals("", mainnet.relayWeightsPublicKey)
+        val explicitEmpty =
+            OhttpNetworkConfiguration(
+                gatewayHost = mainnet.gatewayHost,
+                relayUrl = mainnet.relayUrl,
+                keysDnsName = mainnet.keysDnsName,
+                signingPublicKey = mainnet.signingPublicKey,
+                relayWeightsPublicKey = " \n",
+            )
+        assertEquals(mainnet, explicitEmpty)
+        assertEquals(mainnet.hashCode(), explicitEmpty.hashCode())
+        val withKey =
+            OhttpNetworkConfiguration(
+                gatewayHost = mainnet.gatewayHost,
+                relayUrl = mainnet.relayUrl,
+                keysDnsName = mainnet.keysDnsName,
+                signingPublicKey = mainnet.signingPublicKey,
+                relayWeightsPublicKey = "FC51CD8E6218A1A38DA47ED00230F0580816ED13BA3303AC5DEB911548908025\n",
+            )
+        assertEquals(
+            "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+            withKey.relayWeightsPublicKey
+        )
+        assertFalse(withKey == mainnet)
+        val shown = withKey.toString()
+        assertFalse(shown.contains(withKey.relayWeightsPublicKey), shown)
+        assertTrue(shown.contains("relayWeightsPublicKey=<set>"), shown)
+        assertTrue(shown.endsWith("signingPublicKey=<set>, relayWeightsPublicKey=<set>)"), shown)
+        assertFalse(mainnet.toString().contains("relayWeightsPublicKey"), mainnet.toString())
+        assertTrue(mainnet.toString().endsWith("signingPublicKey=<set>)"), mainnet.toString())
+    }
+
+    @Test
     fun withoutAConfigurationOhttpIsOff() {
         assertNull(OhttpEndpoints.configuration)
         assertNull(LightWalletClient.ohttpGatewayHost(isTestnet = false))

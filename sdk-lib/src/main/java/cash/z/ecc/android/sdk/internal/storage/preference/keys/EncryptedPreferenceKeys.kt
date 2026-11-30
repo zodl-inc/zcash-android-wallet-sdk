@@ -23,8 +23,9 @@ internal object EncryptedPreferenceKeys {
 
     /**
      * The migration transactions, keyed as [PENDING_SUBMIT_PLANS] is (namespace and transaction id):
-     * they are resubmitted until they expire and are never
-     * [cash.z.ecc.android.sdk.internal.transaction.PendingSubmitPlanStore.StoredSubmitPlan.Rejected].
+     * they are never
+     * [cash.z.ecc.android.sdk.internal.transaction.PendingSubmitPlanStore.StoredSubmitPlan.Rejected], and
+     * the Slipstream engine's background resubmission leaves them to the migration broadcaster.
      * See [cash.z.ecc.android.sdk.internal.transaction.MigrationTransactionMarks].
      */
     val PENDING_SUBMIT_MIGRATIONS =

@@ -1,6 +1,7 @@
 package co.electriccoin.lightwallet.client.internal
 
 import co.electriccoin.lightwallet.client.OhttpException
+import co.electriccoin.lightwallet.client.OhttpResponseTooLargeException
 import co.electriccoin.lightwallet.client.OhttpSender
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -59,7 +60,7 @@ class DirectOhttpSender internal constructor(
                 } catch (e: OutOfMemoryError) {
                     // A hostile or huge response: convert to OhttpException so the transport
                     // handles it as a failed request instead of crashing the app.
-                    throw OhttpException("Response too large: out of memory reading sealed response", cause = e)
+                    throw OhttpResponseTooLargeException("Response too large: out of memory reading sealed response", e)
                 }
             }
         }
@@ -119,8 +120,9 @@ class DirectOhttpSender internal constructor(
      * body [read] did not finish is discarded with its connection). An answer with a `priorResponse` was
      * obtained by a follow-up, i.e. the HTTP layer sent a request twice; it is not opened but reported
      * as a protocol failure (the two guards in [RelayConnections] make this unreachable, it is the last
-     * line). Whatever the outcome, the pools retired by a rotation are swept, so a connection that
-     * outlived its generation in flight is closed now.
+     * line). A failure before the request was handed to a connection is marked [RequestNotSent]. Whatever the
+     * outcome, the pools retired by a rotation are swept, so a connection that outlived its generation in
+     * flight is closed now.
      */
     private suspend fun <T> exchange(
         timeoutMs: Int,
@@ -146,6 +148,11 @@ class DirectOhttpSender internal constructor(
                     }
                 }
             }
+        } catch (e: IOException) {
+            // The ticket is taken on the connection, before the request is written: without it, nothing of the
+            // request left this device (DNS, connecting or the TLS handshake failed), and another relay may take it.
+            if (!ticket.sent.get()) RequestNotSent.mark(e)
+            throw e
         } finally {
             connections.reapRetired()
         }
@@ -239,18 +246,15 @@ class DirectOhttpSender internal constructor(
         }
 
         /**
-         * The start of an error page, for the message of the exception that carries its status. Read within
-         * the fixed [MAX_ERROR_BODY_BYTES] and cut there (a longer page is not read on), and a page that
-         * cannot be read gives nothing: the status is the answer, so neither its length nor a failed read
-         * replaces it.
+         * The size of an error page, for the message of the exception that carries its status
+         * ([OhttpSender.refusalDetail]): never its text. Read within the fixed [MAX_ERROR_BODY_BYTES] and cut
+         * there (a longer page is not read on, and counts as that many bytes), and a page that cannot be read
+         * gives nothing: the status is the answer, so neither its length nor a failed read replaces it.
          */
         fun errorDetail(): String =
             runCatching { bodyStream().readPrefix(MAX_ERROR_BODY_BYTES) }
                 .getOrNull()
-                ?.toString(Charsets.UTF_8)
-                ?.take(ERROR_MESSAGE_MAX_LENGTH)
-                ?.takeIf { it.isNotEmpty() }
-                ?.let { ": $it" }
+                ?.let { OhttpSender.refusalDetail(it.size) }
                 .orEmpty()
     }
 
@@ -287,12 +291,11 @@ class DirectOhttpSender internal constructor(
 
     companion object {
         private const val HTTP_OK = 200
-        private const val ERROR_MESSAGE_MAX_LENGTH = 200
         private const val RETRY_AFTER_HEADER = "Retry-After"
 
-        // The most read of an error page (a non-200 answer), whatever the caller's cap for a body: enough
-        // for the ERROR_MESSAGE_MAX_LENGTH characters quoted. The same fixed 64 KiB guard as slipstream's
-        // `read_error_body`, so an oversized error page never turns a 429 or 503 into a size error.
+        // The most read of an error page (a non-200 answer), whatever the caller's cap for a body. The same
+        // fixed 64 KiB guard as slipstream's `read_error_body`, so an oversized error page never turns a 429
+        // or 503 into a size error.
         private const val MAX_ERROR_BODY_BYTES = 64 * 1024
 
         private val deadlines =
@@ -327,11 +330,12 @@ private fun postRequest(
  * The caller's headers, then the sender's fixed values for the two the HTTP layer would otherwise fill
  * in itself when absent: `Accept-Encoding: identity` (OkHttp's `BridgeInterceptor` would send `gzip` and
  * decode transparently, hiding the body's length from the read caps and leaving the relay a choice) and
- * [OhttpSender.FIXED_USER_AGENT] (OkHttp's names its own version). The ZIP's outer request carries
- * exactly `Content-Type`, `Accept` and `Accept-Encoding: identity`, and "a fixed `User-Agent` that is the
- * same for every installation of the application, or none"; the transport passes all four, so these
- * defaults only matter for other callers of the public sender. OkHttp's own `Host`, `Content-Length` and
- * `Connection: Keep-Alive` carry nothing identifying.
+ * [OhttpSender.FIXED_USER_AGENT] (OkHttp's names its own version). The transport passes the native core's
+ * header lists ([co.electriccoin.lightwallet.client.OhttpProfileInfo]), the same for every client:
+ * `Content-Type`, `Accept`, `Accept-Encoding: identity`, `Accept-Language: en` and the fixed `User-Agent` on
+ * the post, the same without `Content-Type` on a fetch; so these defaults only matter for other callers of
+ * the public sender. OkHttp's own `Host`, `Content-Length` and `Connection: Keep-Alive` carry nothing
+ * identifying.
  */
 private fun Request.Builder.withHeaders(headers: List<Pair<String, String>>): Request.Builder =
     apply {
@@ -471,4 +475,4 @@ private fun ByteArray.growFor(
 }
 
 private fun failResponseTooLarge(maxBytes: Int): Nothing =
-    throw OhttpException("Response exceeded the $maxBytes byte limit")
+    throw OhttpResponseTooLargeException("Response exceeded the $maxBytes byte limit")

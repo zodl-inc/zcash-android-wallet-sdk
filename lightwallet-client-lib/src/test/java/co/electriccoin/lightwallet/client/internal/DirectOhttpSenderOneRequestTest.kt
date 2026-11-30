@@ -4,6 +4,7 @@ import co.electriccoin.lightwallet.client.OhttpException
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -89,6 +90,84 @@ class DirectOhttpSenderOneRequestTest {
 
         assertTrue(thrown.message.orEmpty(), thrown.message.orEmpty().contains("send the request again"))
         assertEquals("the relay saw exactly one request", 1, relay.requestCount)
+    }
+
+    @Test
+    fun `a refused connection is marked as a request that was not sent`() {
+        // A port nothing listens on: the connection is refused before any byte of the request can leave.
+        val closedPort = java.net.ServerSocket(0).use { it.localPort }
+
+        val thrown =
+            assertFailsWith<IOException> {
+                runBlocking {
+                    sender.post("http://127.0.0.1:$closedPort/relay", byteArrayOf(1, 2, 3), emptyList(), TIMEOUT_MS)
+                }
+            }
+
+        assertTrue(thrown.toString(), RequestNotSent.isMarked(thrown))
+    }
+
+    @Test
+    fun `a failure after the relay received the request is not marked`() {
+        relay.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+
+        val thrown =
+            assertFailsWith<IOException> {
+                runBlocking {
+                    sender.post(relay.url("/relay").toString(), byteArrayOf(1, 2, 3), emptyList(), TIMEOUT_MS)
+                }
+            }
+
+        assertFalse(thrown.toString(), RequestNotSent.isMarked(thrown))
+        assertEquals("the relay did receive the request", 1, relay.requestCount)
+    }
+
+    @Test
+    fun `an answer that breaks off while it is read is not marked`() {
+        relay.enqueue(
+            MockResponse()
+                .setBody("a sealed answer cut short")
+                .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY),
+        )
+
+        val thrown =
+            assertFailsWith<IOException> {
+                runBlocking {
+                    sender.post(relay.url("/relay").toString(), byteArrayOf(1, 2, 3), emptyList(), TIMEOUT_MS)
+                }
+            }
+
+        assertFalse(thrown.toString(), RequestNotSent.isMarked(thrown))
+    }
+
+    @Test
+    fun `a refusal gives its status and the size of its body, never the body's text`() {
+        val page = "upstream 192.0.2.7 said no, see https://internal.example/trace/abc"
+        relay.enqueue(MockResponse().setResponseCode(SERVICE_UNAVAILABLE).setBody(page))
+        relay.enqueue(MockResponse().setResponseCode(SERVICE_UNAVAILABLE).setBody(page))
+        relay.enqueue(MockResponse().setResponseCode(SERVICE_UNAVAILABLE))
+
+        val posted =
+            assertFailsWith<OhttpException> {
+                runBlocking { sender.post(relay.url("/relay").toString(), byteArrayOf(1), emptyList(), TIMEOUT_MS) }
+            }
+        val fetched =
+            assertFailsWith<OhttpException> {
+                runBlocking { sender.get(relay.url("/ohttp-configs/signed").toString(), emptyList(), TIMEOUT_MS) }
+            }
+        val empty =
+            assertFailsWith<OhttpException> {
+                runBlocking { sender.post(relay.url("/relay").toString(), byteArrayOf(1), emptyList(), TIMEOUT_MS) }
+            }
+
+        assertEquals("Relay/gateway returned HTTP 503: <${page.length} bytes>", posted.message)
+        assertEquals("GET request failed: HTTP 503: <${page.length} bytes>", fetched.message)
+        assertEquals("Relay/gateway returned HTTP 503", empty.message)
+        listOf(posted, fetched).forEach { e ->
+            listOf("192.0.2.7", "internal.example", "upstream").forEach { text ->
+                assertFalse(e.message.orEmpty(), e.message.orEmpty().contains(text))
+            }
+        }
     }
 
     @Test

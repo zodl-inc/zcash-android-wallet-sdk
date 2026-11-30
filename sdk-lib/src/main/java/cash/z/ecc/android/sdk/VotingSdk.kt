@@ -124,6 +124,28 @@ interface VotingSdk {
     suspend fun extractNcRoot(treeStateBytes: ByteArray): ByteArray
 
     /**
+     * Recomputes a vote round id the way the vote chain derives it (Poseidon over the creation
+     * height, snapshot blockhash, proposals hash, vote end time, nullifier IMT root and note
+     * commitment root). A wallet compares the result with the round id the server reported so a
+     * server cannot present different ballot content under a signed round id.
+     *
+     * Stateless. All byte arguments are 32 bytes; the two roots must be canonical Pallas field
+     * elements. Returns the 32-byte round id. Throws on malformed input.
+     *
+     * Pass [snapshotBlockhash] as the vote chain reports it (display order), not in the internal
+     * byte order of a lightwalletd block id; the other order derives a different id.
+     */
+    @Suppress("LongParameterList")
+    suspend fun deriveRoundId(
+        createdAtHeight: Long,
+        snapshotBlockhash: ByteArray,
+        proposalsHash: ByteArray,
+        voteEndTime: Long,
+        nullifierImtRoot: ByteArray,
+        ncRoot: ByteArray
+    ): ByteArray
+
+    /**
      * Extracts the 32-byte ZIP-244 shielded sighash from finalized PCZT bytes.
      *
      * Unlike most of this interface, this is a stateless byte-in/byte-out crypto helper: it needs

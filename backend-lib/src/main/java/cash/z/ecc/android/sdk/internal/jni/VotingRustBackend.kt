@@ -201,6 +201,27 @@ class VotingRustBackend private constructor() {
                 ?: error("extractNcRoot returned null")
         }
 
+    /** See `VotingSdk.deriveRoundId`. */
+    @Throws(RuntimeException::class)
+    suspend fun deriveRoundId(
+        createdAtHeight: Long,
+        snapshotBlockhash: ByteArray,
+        proposalsHash: ByteArray,
+        voteEndTime: Long,
+        nullifierImtRoot: ByteArray,
+        ncRoot: ByteArray
+    ): ByteArray =
+        withContext(Dispatchers.IO) {
+            deriveRoundIdNative(
+                createdAtHeight,
+                snapshotBlockhash,
+                proposalsHash,
+                voteEndTime,
+                nullifierImtRoot,
+                ncRoot
+            ) ?: error("deriveRoundId returned null")
+        }
+
     /**
      * Extracts the 32-byte ZIP-244 shielded sighash from finalized PCZT bytes.
      *
@@ -1019,6 +1040,17 @@ class VotingRustBackend private constructor() {
         @JvmStatic
         @Throws(RuntimeException::class)
         private external fun extractNcRootNative(treeStateBytes: ByteArray): ByteArray?
+
+        @JvmStatic
+        @Throws(RuntimeException::class)
+        private external fun deriveRoundIdNative(
+            createdAtHeight: Long,
+            snapshotBlockhash: ByteArray,
+            proposalsHash: ByteArray,
+            voteEndTime: Long,
+            nullifierImtRoot: ByteArray,
+            ncRoot: ByteArray
+        ): ByteArray?
 
         @JvmStatic
         @Throws(RuntimeException::class)

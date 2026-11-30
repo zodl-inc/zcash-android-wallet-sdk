@@ -283,6 +283,72 @@ class VotingSdkImplTest {
         }
 
     @Test
+    fun shareTrackingSession_run_refreshes_the_host_list_first_on_the_ohttp_route() =
+        runBlocking {
+            val order = mutableListOf<String>()
+            val trackingSession = mock(TypesafeShareTrackingSession::class.java)
+            `when`(trackingSession.run(0L, false, listOf("https://helper.example"), -1L)).thenAnswer {
+                order += "run"
+                shareTrackingReportFixture()
+            }
+            val session = VotingShareTrackingSessionImpl(trackingSession) { order += "refresh" }
+
+            session.run(null, false, listOf("https://helper.example"), -1L)
+
+            assertEquals(listOf("refresh", "run"), order)
+        }
+
+    @Test
+    fun shareTrackingSession_run_does_not_refresh_with_tor_on_or_a_custom_server() =
+        runBlocking {
+            var refreshes = 0
+            val trackingSession = mock(TypesafeShareTrackingSession::class.java)
+            `when`(trackingSession.run(7L, false, listOf("https://helper.example"), -1L)).thenReturn(
+                shareTrackingReportFixture()
+            )
+            `when`(trackingSession.run(0L, true, listOf("https://helper.example"), -1L)).thenReturn(
+                shareTrackingReportFixture()
+            )
+            val session = VotingShareTrackingSessionImpl(trackingSession) { refreshes++ }
+
+            session.run(torLease(7L), false, listOf("https://helper.example"), -1L)
+            session.run(null, true, listOf("https://helper.example"), -1L)
+
+            assertEquals(0, refreshes)
+        }
+
+    @Test
+    fun syncVoteTree_refreshes_the_host_list_first_on_the_ohttp_route() =
+        runBlocking {
+            val order = mutableListOf<String>()
+            val votingDb = mock(TypesafeVotingDb::class.java)
+            `when`(votingDb.syncVoteTree(0L, false, "round-1", "https://node.example")).thenAnswer {
+                order += "sync"
+                5L
+            }
+            val session = VotingDbSessionImpl(votingDb) { order += "refresh" }
+
+            assertEquals(5L, session.syncVoteTree(null, false, "round-1", "https://node.example"))
+
+            assertEquals(listOf("refresh", "sync"), order)
+        }
+
+    @Test
+    fun syncVoteTree_does_not_refresh_with_tor_on_or_a_custom_server() =
+        runBlocking {
+            var refreshes = 0
+            val votingDb = mock(TypesafeVotingDb::class.java)
+            `when`(votingDb.syncVoteTree(0L, true, "round-1", "https://node.example")).thenReturn(1L)
+            `when`(votingDb.syncVoteTree(9L, false, "round-1", "https://node.example")).thenReturn(2L)
+            val session = VotingDbSessionImpl(votingDb) { refreshes++ }
+
+            session.syncVoteTree(null, true, "round-1", "https://node.example")
+            session.syncVoteTree(torLease(9L), false, "round-1", "https://node.example")
+
+            assertEquals(0, refreshes)
+        }
+
+    @Test
     fun shareTrackingSession_close_and_cancel_forward_to_the_session() =
         runBlocking {
             val trackingSession = mock(TypesafeShareTrackingSession::class.java)

@@ -143,6 +143,32 @@ runs:
         restore-keys: |
           ${{ runner.os }}-rust-v3-
 
+    # Self-hosted runners carry SCCACHE_BUCKET (a shared S3 compilation cache that every run and
+    # pull request reads; the Actions cache above is per ref). Rust jobs only.
+    - name: Shared Rust compilation cache (self-hosted runners)
+      if: inputs.rust-cache == 'true'
+      shell: bash
+      run: |
+        # SCCACHE_BUCKET comes from the runner pod's environment, which the `env` expression
+        # context does not see, so the check is here.
+        if [ -z "${SCCACHE_BUCKET:-}" ] || ! command -v sccache >/dev/null; then
+          echo "No shared compilation cache on this runner"
+          exit 0
+        fi
+        # The server reads its settings at start; later rustc calls (cargo, also when Gradle
+        # spawns it) get the same values from GITHUB_ENV and reuse it, or restart it.
+        export SCCACHE_S3_KEY_PREFIX="${GITHUB_REPOSITORY#*/}"
+        export SCCACHE_IDLE_TIMEOUT=0
+        {
+          echo "RUSTC_WRAPPER=sccache"
+          echo "SCCACHE_S3_KEY_PREFIX=${SCCACHE_S3_KEY_PREFIX}"
+          echo "SCCACHE_IDLE_TIMEOUT=0"
+          # sccache cannot cache incremental compilation.
+          echo "CARGO_INCREMENTAL=0"
+        } >> "$GITHUB_ENV"
+        sccache --start-server
+        sccache --show-stats
+
     # The App token is used by this one step only: the private git dependencies are fetched into
     # ~/.cargo/git here, and every later cargo build (Gradle's included) finds the locked revisions
     # there without fetching. The token reaches git through GIT_CONFIG_* variables of this step,

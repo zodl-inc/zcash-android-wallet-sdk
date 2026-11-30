@@ -934,8 +934,61 @@ pub extern "C" fn Java_com_zodl_slipstream_SlipstreamNative_findTransactionsByMe
     unwrap_exc_or(&mut env, res, std::ptr::null_mut())
 }
 
-/// `listResubmissionCandidates`: unmined, unexpired, outgoing transactions — the resubmission
-/// ticker's candidate set. `chainTip` binds as INTEGER (no TEXT-affinity workaround).
+/// Whether the open connection's schema has the Orchard -> Ironwood migration engine's own
+/// transactions table, with its `txid` column (created by the pool-migration schema migration;
+/// absent on a DB that hasn't run it yet). Same runtime-checked posture as
+/// [`has_zip318_kind_column`].
+fn has_migration_transactions_table(conn: &rusqlite::Connection) -> bool {
+    conn.prepare("SELECT txid FROM orchard_ironwood_migration_transactions LIMIT 0")
+        .is_ok()
+}
+
+/// Whether `v_transactions` has both columns [`resubmission_candidates_sql`]'s classification
+/// filter reads.
+fn has_resubmission_classification(conn: &rusqlite::Connection) -> bool {
+    has_zip318_kind_column(conn, "v_transactions")
+        && conn
+            .prepare("SELECT pool_crossing_value FROM v_transactions LIMIT 0")
+            .is_ok()
+}
+
+/// The resubmission scan's SQL. Unmined, unexpired, outgoing transactions, minus every ZIP 318
+/// migration transaction: those are delivered only by the migration broadcaster, which honours
+/// the migration's own network-privacy choice (ZIP 318: every migration broadcast uses the
+/// selected anonymity network). The generic retry sends over the app-wide Tor setting instead,
+/// so retrying a migration transaction there could send it directly to a lightwalletd that
+/// already saw it over Tor, linking the user's IP to the pool crossing.
+///
+/// A migration transaction is recognised two ways, each only where the schema has it: by the
+/// migration engine having scheduled it (`orchard_ironwood_migration_transactions`), and by its
+/// classification (`Zip318Classification::to_code`): a preparation (`zip318_kind` 2, always a
+/// self-send), or a transfer (3) that crossed into the wallet's own account (`pool_crossing_value`
+/// set). A transfer-shaped payment to someone else keeps its ordinary retry. The classification
+/// covers a migration transaction the engine has no row for, such as one from another device on
+/// the same seed; the engine table covers one that is not classified yet.
+fn resubmission_candidates_sql(has_classification: bool, has_migration_table: bool) -> String {
+    let mut sql = String::from(
+        "SELECT tx.txid, tx.raw FROM v_transactions AS tx WHERE tx.mined_height IS NULL \
+         AND tx.expiry_height > ? AND tx.account_balance_delta < 0",
+    );
+    if has_classification {
+        sql.push_str(
+            " AND tx.zip318_kind <> 2 \
+             AND NOT (tx.zip318_kind = 3 AND tx.pool_crossing_value IS NOT NULL)",
+        );
+    }
+    if has_migration_table {
+        sql.push_str(
+            " AND NOT EXISTS (SELECT 1 FROM orchard_ironwood_migration_transactions AS mt \
+             WHERE mt.txid = tx.txid)",
+        );
+    }
+    sql
+}
+
+/// `listResubmissionCandidates`: unmined, unexpired, outgoing transactions that are not ZIP 318
+/// migration transactions (see [`resubmission_candidates_sql`]) — the resubmission ticker's
+/// candidate set. `chainTip` binds as INTEGER (no TEXT-affinity workaround).
 #[unsafe(no_mangle)]
 pub extern "C" fn Java_com_zodl_slipstream_SlipstreamNative_listResubmissionCandidates<'local>(
     mut env: JNIEnv<'local>,
@@ -947,11 +1000,12 @@ pub extern "C" fn Java_com_zodl_slipstream_SlipstreamNative_listResubmissionCand
         let db_path = java_string_to_rust(env, &db_path)?;
         let conn = read_query::open_read_only(&db_path)?;
 
+        let sql = resubmission_candidates_sql(
+            has_resubmission_classification(&conn),
+            has_migration_transactions_table(&conn),
+        );
         let mut stmt = conn
-            .prepare(
-                "SELECT tx.txid, tx.raw FROM v_transactions AS tx WHERE tx.mined_height IS NULL \
-                 AND tx.expiry_height > ? AND tx.account_balance_delta < 0",
-            )
+            .prepare(&sql)
             .map_err(|e| anyhow!("listResubmissionCandidates prepare: {e}"))?;
         let mut rows = stmt
             .query(rusqlite::params![chain_tip])
@@ -989,4 +1043,86 @@ pub extern "C" fn Java_com_zodl_slipstream_SlipstreamNative_listResubmissionCand
         Ok(arr.into_raw())
     });
     unwrap_exc_or(&mut env, res, std::ptr::null_mut())
+}
+
+#[cfg(test)]
+mod resubmission_candidates_sql_tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    /// A wallet with one plain unmined send (txid 1), one classified migration transfer into the
+    /// wallet's own account (2), one classified preparation (3), one migration transfer the engine
+    /// scheduled but the wallet has not classified yet (4), and one transfer-shaped payment to
+    /// someone else (5, no `pool_crossing_value`).
+    fn wallet() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (txid BLOB, raw BLOB, mined_height INTEGER, expiry_height INTEGER,
+                             account_balance_delta INTEGER, zip318_kind INTEGER,
+                             pool_crossing_value INTEGER);
+             INSERT INTO t VALUES (x'01', x'aa', NULL, 100, -10, 0, NULL),
+                                  (x'02', x'bb', NULL, 100, -10, 3, 1000000),
+                                  (x'03', x'cc', NULL, 100, -10, 2, NULL),
+                                  (x'04', x'dd', NULL, 100, -10, 0, NULL),
+                                  (x'05', x'ee', NULL, 100, -1000010, 3, NULL);
+             CREATE VIEW v_transactions AS SELECT * FROM t;
+             CREATE TABLE orchard_ironwood_migration_transactions (txid BLOB);
+             INSERT INTO orchard_ironwood_migration_transactions VALUES (x'02'), (x'04');",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn candidates(conn: &Connection) -> Vec<Vec<u8>> {
+        let sql = resubmission_candidates_sql(
+            has_resubmission_classification(conn),
+            has_migration_transactions_table(conn),
+        );
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let mut txids: Vec<Vec<u8>> = stmt
+            .query_map(rusqlite::params![50i64], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        txids.sort();
+        txids
+    }
+
+    #[test]
+    fn migration_transactions_are_never_candidates() {
+        assert_eq!(candidates(&wallet()), vec![vec![0x01u8], vec![0x05u8]]);
+    }
+
+    #[test]
+    fn engine_table_alone_still_excludes_scheduled_transactions() {
+        let conn = wallet();
+        conn.execute_batch(
+            "DROP VIEW v_transactions;
+             CREATE VIEW v_transactions AS
+             SELECT txid, raw, mined_height, expiry_height, account_balance_delta FROM t;",
+        )
+        .unwrap();
+        assert_eq!(
+            candidates(&conn),
+            vec![vec![0x01u8], vec![0x03u8], vec![0x05u8]]
+        );
+    }
+
+    #[test]
+    fn classification_alone_still_excludes_classified_transactions() {
+        let conn = wallet();
+        conn.execute_batch("DROP TABLE orchard_ironwood_migration_transactions;")
+            .unwrap();
+        assert_eq!(
+            candidates(&conn),
+            vec![vec![0x01u8], vec![0x04u8], vec![0x05u8]]
+        );
+    }
+
+    #[test]
+    fn plain_query_when_neither_is_present() {
+        let sql = resubmission_candidates_sql(false, false);
+        assert!(!sql.contains("zip318_kind"));
+        assert!(!sql.contains("orchard_ironwood_migration_transactions"));
+    }
 }

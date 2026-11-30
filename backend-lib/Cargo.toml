@@ -1,6 +1,6 @@
 [package]
 name = "zcash-android-wallet-sdk"
-version = "8.1.1"
+version = "8.2.0"
 authors = [
     "Jack Grigg <jack@z.cash>",
     "Kevin Gorham <kevin.gorham@z.cash>",
@@ -121,10 +121,20 @@ serde_json = "1"
 # features the networked `Client` (reqwest, tokio) is not compiled: the Kotlin transport does
 # the I/O. The JNI surface is `src/main/rust/ohttp.rs`. From crates.io (1.0): the crate carries
 # no endpoint or key, the app passes the configuration of each network in at runtime
-# (`src/main/rust/ohttp_config.rs`), and a network without one has OHTTP off. zodl-slipstream
-# resolves the same crate (one copy): the engine takes the `OhttpNetworks` this crate builds,
-# and both share one relay backoff table.
-zodl-ohttp-client = { version = "1.0.1", default-features = false }
+# (`src/main/rust/ohttp_config.rs`), and a network without one has OHTTP off. 2.0 gives every
+# preset the same relay headers; the Kotlin transport sends the preset's lists as they are
+# (`profileInfo`). zodl-slipstream must resolve the same crate (one copy): the engine takes the
+# `OhttpNetworks` this crate builds (a second version or source would make it a different
+# type), and both share one relay backoff table and one relay selector. 2.2.0 and later read a relay list
+# (`relay_url` = `URL,URL`): the Kotlin transport chooses the relay of every post
+# (`nativeChooseRelayForWhere`, only for a post it will send and never a relay it has paused itself:
+# 2.3.0 and later may make it a relay's probe) and reports its outcome with the probe token of its
+# choice (2.4.0). 2.5.0 adds relay weights (2.6.0 names `relay_weights_pubkey` when the other
+# network's key is given as one): with a network's relay weights key
+# (`OhttpNetworkConfiguration.relayWeightsPublicKey`), the signed block of the key configuration
+# sets the relays' shares. From crates.io; the engine's `^2.1.0` resolves to the same 2.6.0, so the
+# graph keeps one copy of the crate.
+zodl-ohttp-client = { version = "2.6.0", default-features = false }
 tonic = "0.14"
 
 # Logging
@@ -208,6 +218,11 @@ zcash_voting = { version = "=5.3.0", default-features = false, features = ["lrz"
 pasta_curves = { version = "0.6.1", features = ["asm"] }
 ff = { version = "0.14" }
 
+# `deriveRoundIdNative` (voting/rounds.rs) recomputes a vote round id with the same Poseidon
+# (P128Pow5T3, ConstantLength<8>) the vote chain uses. Already in the graph via zcash_voting and
+# halo2_gadgets.
+halo2_poseidon = "0.2"
+
 # Slipstream sync engine. Its JNI binding is folded into this crate as the `slipstream` module
 # (src/main/rust/slipstream/), gated by the off-by-default `slipstream` feature above, so the
 # `Java_com_zodl_slipstream_*` exports link into THIS cdylib instead of a separate
@@ -217,8 +232,9 @@ ff = { version = "0.14" }
 # from under it (the dual-instance SIGBUS/disk-I/O hazard; see
 # docs/slipstream/android/worklog/ARCHIVE-phases-0-9.md for the full writeup). The engine is
 # the `zodl-slipstream` crate, built against the same librustzcash generation as the rest of this graph (verify
-# with `cargo tree -d` after any bump). It resolves from crates.io, with no `[patch.crates-io]` entry.
-slipstream-core = { package = "zodl-slipstream", version = "0.6.0", optional = true }
+# with `cargo tree -d` after any bump). 0.7.0 carries the gateway's third-party host lists and the
+# zodl-ohttp-client 2.x its configuration types come from.
+slipstream-core = { package = "zodl-slipstream", version = "=0.7.0", optional = true }
 # The module's owned engine runtime (HOSTING.md §3.1) and the logcat logging layer it wires up.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"], optional = true }
 
@@ -290,8 +306,9 @@ bip0039 = "0.12"
 base64 = "0.22"
 ed25519-dalek = "2"
 sha2 = "0.10"
-# Same release as zodl-ohttp-client, so the tests run against the gateway of the client they test.
-# The repository is public, so no token is needed.
+# The gateway of zodl-ohttp-client 1.0.1: the wire protocol these tests exercise is the same in
+# 2.4.0, and the gateway reads none of the outer headers. The repository is public, so no token is
+# needed.
 ohttp-gateway = { git = "https://github.com/zodl-inc/zodl-ohttp.git", rev = "98d3f87febdc005d0f5e2d5de399a1b0eabf9f85" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 # Driving the gateway's streaming response encoder (`chunked_stream::encode_response_stream`,
@@ -330,12 +347,11 @@ crate-type = ["staticlib", "cdylib"]
 #zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "REPLACE_ME" }
 #zip321 = { git = "https://github.com/zcash/librustzcash", rev = "REPLACE_ME" }
 
-# Tor hotfix: librustzcash 0.25.0 (branch michal/zcb-0.25.0-arti-0.44) and zodl-slipstream 0.6.0
-# (branch michal/slipstream-0.6.0-arti-0.44), each moved to Arti 0.44. Arti 0.43's guard sampler
+# Tor hotfix: librustzcash 0.25.0 (branch michal/zcb-0.25.0-arti-0.44) moved to Arti 0.44 (zodl-slipstream
+# has its own pin below). Arti 0.43's guard sampler
 # returns no guards while the Tor consensus omits its bandwidth-weights line, so Tor never builds a
 # circuit. Every librustzcash crate in the graph is pinned to the same revision, because they
-# depend on each other by path. Remove these pins once releases of librustzcash and zodl-slipstream
-# ship Arti 0.44 or later.
+# depend on each other by path. Remove these pins once a librustzcash release ships Arti 0.44 or later.
 equihash = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
 f4jumble = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
 pczt = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
@@ -350,7 +366,6 @@ zcash_proofs = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a
 zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
 zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
 zip321 = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
-zodl-slipstream = { git = "https://github.com/zodl-inc/slipstream", rev = "80f95741896543a22262182ab37a5a05d484d2e7" }
 
 # The Ledger tests build the Orchard proving key once, to extract and verify a proof-bearing
 # transaction a device signed. Key generation synthesizes the Orchard circuit, which takes minutes

@@ -5,6 +5,7 @@ import co.electriccoin.lightwallet.client.OhttpCodecRequest
 import co.electriccoin.lightwallet.client.OhttpCompletion
 import co.electriccoin.lightwallet.client.OhttpException
 import co.electriccoin.lightwallet.client.OhttpInternalException
+import co.electriccoin.lightwallet.client.OhttpRelayChoice
 import co.electriccoin.lightwallet.client.OhttpSender
 import kotlinx.coroutines.test.runTest
 import org.junit.Test
@@ -14,6 +15,8 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -45,11 +48,21 @@ class RustOhttpToolTest {
                 listOf(
                     "Content-Type" to "message/ohttp-chunked-req",
                     "Accept" to "message/ohttp-chunked-res",
-                    "Accept-Encoding" to "identity"
+                    "Accept-Encoding" to "identity",
+                    "Accept-Language" to "en",
+                    "User-Agent" to OhttpSender.FIXED_USER_AGENT
                 ),
                 profile.postHeaders
             )
-            assertEquals(listOf("Accept" to "application/json"), profile.keyFetchHeaders)
+            assertEquals(
+                listOf(
+                    "Accept" to "application/json",
+                    "Accept-Encoding" to "identity",
+                    "Accept-Language" to "en",
+                    "User-Agent" to OhttpSender.FIXED_USER_AGENT
+                ),
+                profile.keyFetchHeaders
+            )
             assertEquals(OhttpSender.MAX_SEALED_RESPONSE_BYTES.toLong(), profile.maxSealedResponseBytes)
             assertEquals(OhttpSender.MAX_KEY_CONFIG_BYTES.toLong(), profile.maxKeyConfigBytes)
             assertEquals(0L, profile.cacheRefreshMarginSecs)
@@ -109,7 +122,7 @@ class RustOhttpToolTest {
         }
 
     @Test
-    fun a_second_400_is_final_and_other_statuses_are_refused_with_their_body() =
+    fun a_second_400_is_final_and_other_statuses_are_refused_with_the_size_of_their_body() =
         runTest {
             val codec = RustOhttpTool.new()
 
@@ -120,10 +133,10 @@ class RustOhttpToolTest {
 
             assertIs<OhttpCompletion.Refused>(second)
             assertEquals(400, second.status)
-            assertEquals("nope", second.detail)
+            assertEquals("<4 bytes>", second.detail)
             assertIs<OhttpCompletion.Refused>(unavailable)
             assertEquals(503, unavailable.status)
-            assertEquals("busy", unavailable.detail)
+            assertEquals("<4 bytes>", unavailable.detail)
         }
 
     @Test
@@ -214,7 +227,8 @@ class RustOhttpToolTest {
      * a refused value is an [IllegalArgumentException] naming the network, the field and the rule but
      * not the value, and installs nothing; a valid configuration is then accepted, an equal one again
      * too, and a different one is an [IllegalStateException]. The configuration is set once per
-     * process, so this is the only test here that installs one.
+     * process, so this test and [a_relay_choice_reaches_its_report_across_jni] install the same one (an
+     * equal configuration installs nothing new, whichever runs first).
      */
     @Test
     fun native_configure_maps_a_refusal_then_accepts_a_valid_configuration_once() =
@@ -238,6 +252,31 @@ class RustOhttpToolTest {
                     configure(gatewayHost = "other-gateway.example")
                 }
             assertTrue(different.message.orEmpty().contains("already installed"), different.message)
+        }
+
+    /**
+     * The JNI path of a relay choice and its reports: `JniRelayChoice` comes back with the relay and the raw
+     * bits of its probe (none for a single relay), an ineligible relay is not chosen, and the reports take
+     * any 64 bits back (none, the top bit set, all set) without a failure.
+     */
+    @Test
+    fun a_relay_choice_reaches_its_report_across_jni() =
+        runTest {
+            RustBackend.loadLibrary()
+            configure(gatewayHost = "ohttp-gateway.example")
+            val codec = RustOhttpTool.new()
+
+            val choice = assertNotNull(codec.chooseRelayWhere("ohttp-gateway.example", emptySet()))
+            assertEquals("https://relay.example/relay", choice.url)
+            assertEquals(OhttpRelayChoice.NO_PROBE, choice.probe)
+            assertNull(codec.chooseRelayWhere("ohttp-gateway.example", setOf(choice.url)))
+            assertNull(codec.chooseRelayWhere("lightwalletd.example", emptySet()))
+
+            for (probe in listOf(choice.probe, 0x8000_0000_0000_0000uL, ULong.MAX_VALUE)) {
+                codec.noteRelayFailure(choice.url, 0, probe)
+                codec.noteRelayAnswered(choice.url, probe)
+                codec.noteRelaySuccess(choice.url, 0, probe)
+            }
         }
 
     private fun configure(gatewayHost: String) =

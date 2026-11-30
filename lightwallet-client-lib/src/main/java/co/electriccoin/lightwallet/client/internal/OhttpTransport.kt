@@ -7,9 +7,13 @@ import co.electriccoin.lightwallet.client.OhttpCodecResponse
 import co.electriccoin.lightwallet.client.OhttpCompletion
 import co.electriccoin.lightwallet.client.OhttpException
 import co.electriccoin.lightwallet.client.OhttpProfileInfo
+import co.electriccoin.lightwallet.client.OhttpRelayChoice
+import co.electriccoin.lightwallet.client.OhttpRequestTooLargeException
 import co.electriccoin.lightwallet.client.OhttpResponseDecoder
 import co.electriccoin.lightwallet.client.OhttpResponseEvents
 import co.electriccoin.lightwallet.client.OhttpResponseHead
+import co.electriccoin.lightwallet.client.OhttpResponseTooLargeException
+import co.electriccoin.lightwallet.client.OhttpSealedRequest
 import co.electriccoin.lightwallet.client.OhttpSender
 import co.electriccoin.lightwallet.client.OhttpVerifiedKey
 import co.electriccoin.lightwallet.client.health.OhttpHealthCenter
@@ -20,6 +24,7 @@ import co.electriccoin.lightwallet.client.health.OhttpHealthStage
 import co.electriccoin.lightwallet.client.health.OhttpHealthTraffic
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
+import java.io.IOException
 import java.io.InputStream
 import java.net.SocketTimeoutException
 import kotlin.coroutines.cancellation.CancellationException
@@ -30,7 +35,14 @@ import kotlin.coroutines.cancellation.CancellationException
  *
  * The protocol itself (signed key configuration, Binary HTTP, HPKE, outer-status classification,
  * size caps) is done by the shared native core behind [codec]; this class keeps the I/O, the key
- * cache, the retry loop and the trace id.
+ * cache, the relay of every post and the trace id.
+ *
+ * A network's relay may be a list ([OhttpCodec.relaysFor]): [relayUrl] is its stable first relay (key
+ * fetch, pause of the DNS fallback, health identity), and every post goes to the relay the codec chooses
+ * for it ([OhttpCodec.chooseRelayFor]), whose outcome is reported back. A request is sent at most once: it
+ * may move to another relay only when nothing was sent (its relay paused, or connecting failed), and is
+ * never sent again after an outer status or once its body may have left. With one relay, everything goes
+ * to [relayUrl], as before relay lists.
  *
  * Pure JVM apart from [codec] (OkHttp through the default [sender]) so that the whole
  * OHTTP path can be exercised from a plain unit test with a fake [codec].
@@ -70,6 +82,18 @@ internal class OhttpTransport(
     private val healthRoute = OhttpHealthRoute(gatewayHost.lowercase(), relayUrl, sender.viaTor)
     private var cachedKey: ByteArray? = initialKey
     private var cachedExpiry: Long? = initialExpirySeconds
+
+    /**
+     * The gateway could not open a request sealed to the cached key (an outer 400/422) under a profile
+     * that keeps the key until its replacement arrives: the next [keyConfig] fetches afresh.
+     */
+    private var refetchDue = false
+
+    /**
+     * Moves on with every change of the cached key (an install or a drop), so that a fetch that began before
+     * a change does not undo it: such a fetch installs nothing (see [keyConfig]).
+     */
+    private var cacheGeneration = 0L
     private val clientTrace: OhttpClientTrace? =
         if (OhttpDebugFlags.allowTracePrefix) {
             ohttpClientTraceIdPrefix?.let { OhttpClientTrace(it) }
@@ -77,72 +101,155 @@ internal class OhttpTransport(
             null
         }
     private val profile: OhttpProfileInfo by lazy { codec.profileInfo() }
-    private val signedConfigUrl: String by lazy { codec.signedConfigUrl(relayUrl) }
+
+    /**
+     * The relays of this transport in configuration order: the codec's list for [gatewayHost] when it has
+     * several and its first is [relayUrl] (the stable relay this transport was built for), else [relayUrl]
+     * alone. With one relay everything goes to [relayUrl] and no outcome is reported.
+     */
+    private val relays: List<String> by lazy {
+        codec.relaysFor(gatewayHost).takeIf { it.size > 1 && it.first() == relayUrl } ?: listOf(relayUrl)
+    }
+
+    private val severalRelays: Boolean get() = relays.size > 1
+
+    /**
+     * Where the signed key configuration is fetched, in order, each relay with its envelope URL: through
+     * the stable relay first, then through the others. A relay or envelope URL that is not https fails
+     * closed here, before any request.
+     */
+    private val keySources: List<Pair<String, String>> by lazy {
+        relays.map { relay ->
+            requireHttps(relay)
+            relay to codec.signedConfigUrl(relay).also(::requireHttps)
+        }
+    }
 
     /**
      * The relay pause of requests over Tor is kept apart from the one outside Tor (ZIP "Retrieval,
      * caching and rotation"), so that neither links the two.
      */
-    private val backoffKey: String = if (sender.viaTor) "tor $relayUrl" else relayUrl
+    private fun backoffKeyOf(relay: String): String = if (sender.viaTor) "tor $relay" else relay
+
+    /** The pause of the stable relay, which also holds the DNS fallback. */
+    private val backoffKey: String = backoffKeyOf(relayUrl)
 
     /**
      * Fetches (or returns the cached) gateway key. A key is used until the `not_after` of its signed
      * configuration (less the codec's refresh margin); a forced refresh discards the cached key
      * before the fetch, when the codec's cache rules say so.
      *
-     * Non-https URLs fail closed without any request. A failed relay fetch or verification falls back to
-     * DNS-over-HTTPS; when that fails too, the relay error is thrown. A 429, or the relay's running pause,
-     * is the relay's back-off signal, not a relay that could not deliver: it is thrown without the DNS
-     * fallback. [timeoutMs] (at most [KEY_FETCH_TIMEOUT_MS]) bounds the relay fetch and every DNS attempt
-     * together.
+     * Non-https URLs fail closed without any request. The envelope is fetched through the stable relay
+     * ([relayUrl]); with a relay list, when that fails, through the others in list order, then from
+     * DNS-over-HTTPS; when all of that fails, the stable relay's error is thrown. A 429, or a relay's
+     * running pause, is the relay's back-off signal, not a relay that could not deliver: such a relay is
+     * passed over, and when every relay answered so it is thrown without the DNS fallback. [timeoutMs] (at
+     * most [KEY_FETCH_TIMEOUT_MS]) bounds every relay fetch and every DNS attempt together; with a list the
+     * stable relay gets half of it (3 s to 10 s), each other relay an equal part of what is left. A failed
+     * fetch does not hold a relay out of the choice of posts.
+     *
+     * A fetched key is cached only if the cache did not change while it was fetched (no install, no drop
+     * after an outer 400/422): otherwise a usable key another request installed meanwhile is returned, else
+     * the fetched key is used for this call without being cached.
      */
     suspend fun keyConfig(
         forceRefresh: Boolean = false,
         timeoutMs: Int = KEY_FETCH_TIMEOUT_MS,
     ): ByteArray {
         val nowSeconds = System.currentTimeMillis() / MILLIS_PER_SECOND
-        synchronized(lock) {
-            if (forceRefresh && profile.dropBeforeRefetch) {
-                cachedKey = null
-                cachedExpiry = null
+        val startedAt =
+            synchronized(lock) {
+                val force = forceRefresh || refetchDue
+                if (force && profile.dropBeforeRefetch && cachedKey != null) {
+                    cachedKey = null
+                    cachedExpiry = null
+                    cacheGeneration++
+                }
+                cachedUsable(nowSeconds)?.takeIf { !force }?.let { return it }
+                cacheGeneration
             }
-            val cached = cachedKey
-            val expiry = cachedExpiry
-            // A pre-seeded key without an expiry (test-only) never expires.
-            val fresh = expiry == null || expiry - nowSeconds > profile.cacheRefreshMarginSecs
-            if (!forceRefresh && cached != null && fresh) {
-                return cached
-            }
-        }
 
         // Configuration errors fail closed, before any request and without the DNS fallback.
-        requireHttps(relayUrl)
-        requireHttps(signedConfigUrl)
-
-        // The relay's running pause fails the fetch closed here, before the fetch whose 429 would be
-        // noted below: a refusal `check` produces is never noted again (that moved the pause end
-        // forward by up to a second per attempt), and the DNS fallback is not entered for it.
-        RelayBackoff.check(backoffKey, codec = codec)
-
+        val sources = keySources
         val deadline = CallDeadline(minOf(timeoutMs, KEY_FETCH_TIMEOUT_MS))
-        val verified =
-            runCatching { fetchFromRelay(deadline.remainingMs()) }.getOrElse { relayErr ->
-                if (relayErr is OhttpException) {
-                    RelayBackoff.noteIfRateLimited(backoffKey, relayErr, codec)
-                }
-                if (relayErr is CancellationException || relayErr.isRelayRateLimit()) throw relayErr
-                logger("OHTTP relay key config failed: $relayErr, trying DNS")
-                tryDnsFallback(deadline) ?: throw relayErr
-            }
+        val verified = fetchThroughRelays(sources, deadline)
 
         logger("OHTTP signed key config verified: network=${verified.network}, valid_until=${verified.notAfter}")
 
-        synchronized(lock) {
-            cachedKey = verified.key
-            cachedExpiry = verified.notAfter
+        return synchronized(lock) {
+            if (cacheGeneration != startedAt) {
+                // The cache changed while this fetch ran: keep what it holds now.
+                cachedUsable(currentSeconds()) ?: verified.key
+            } else {
+                cachedKey = verified.key
+                cachedExpiry = verified.notAfter
+                refetchDue = false
+                cacheGeneration++
+                verified.key
+            }
         }
-        return verified.key
     }
+
+    /** The cached key if it may be used at [nowSeconds] (and no refetch is due), else null. Under [lock]. */
+    private fun cachedUsable(nowSeconds: Long): ByteArray? {
+        val cached = cachedKey ?: return null
+        val expiry = cachedExpiry
+        // A pre-seeded key without an expiry (test-only) never expires.
+        val fresh = expiry == null || expiry - nowSeconds > profile.cacheRefreshMarginSecs
+        return cached.takeIf { fresh && !refetchDue }
+    }
+
+    /** [keyConfig]'s fetch: every relay of [sources] (relay, envelope URL) in turn, then DNS. */
+    @Suppress("ThrowsCount")
+    private suspend fun fetchThroughRelays(
+        sources: List<Pair<String, String>>,
+        deadline: CallDeadline,
+    ): OhttpVerifiedKey {
+        var firstError: Throwable? = null
+        var onlyBackoff = true
+        for ((index, source) in sources.withIndex()) {
+            val (relay, url) = source
+            val leftMs = deadline.remainingMsOrNull() ?: break
+            val relayKey = backoffKeyOf(relay)
+            // A running pause fails this source closed before the fetch whose 429 would be noted: a refusal
+            // `check` produces is never noted again (that moved the pause end forward by up to a second per
+            // attempt).
+            val paused = runCatching { RelayBackoff.check(relayKey, codec = codec) }.exceptionOrNull()
+            val error =
+                paused ?: runCatching { fetchFromRelay(url, keyFetchShareMs(index, sources.size, leftMs)) }.fold(
+                    onSuccess = { return it },
+                    onFailure = { failure ->
+                        if (failure is OhttpException) RelayBackoff.noteIfRateLimited(relayKey, failure, codec)
+                        failure
+                    },
+                )
+            if (error is CancellationException) throw error
+            if (firstError == null) firstError = error
+            if (!error.isRelayRateLimit()) onlyBackoff = false
+            logger("OHTTP key config through relay ${index + 1} of ${sources.size} failed: $error")
+        }
+        // No relay was tried only when the key fetch's time was up before the first.
+        val relayError = firstError ?: SocketTimeoutException("OHTTP call deadline exceeded")
+        if (firstError != null && onlyBackoff) throw relayError
+        logger("OHTTP relay key config failed, trying DNS")
+        return tryDnsFallback(deadline) ?: throw relayError
+    }
+
+    /**
+     * The time of the fetch through the [index]th of [count] relays, out of the [leftMs] the key fetch has
+     * left: all of it for a single relay; with a list, half of it (3 s to 10 s) for the stable relay, then
+     * an equal part of what is left for each relay still to try.
+     */
+    private fun keyFetchShareMs(
+        index: Int,
+        count: Int,
+        leftMs: Int,
+    ): Int =
+        when {
+            count == 1 -> leftMs
+            index == 0 -> (leftMs / 2).coerceIn(MIN_FIRST_KEY_FETCH_MS, MAX_FIRST_KEY_FETCH_MS).coerceAtMost(leftMs)
+            else -> (leftMs / (count - index)).coerceAtLeast(1)
+        }
 
     /** The time an envelope is verified at: when it arrived, not when the fetch began. */
     private fun currentSeconds(): Long = System.currentTimeMillis() / MILLIS_PER_SECOND
@@ -153,8 +260,12 @@ internal class OhttpTransport(
         }
     }
 
-    private suspend fun fetchFromRelay(timeoutMs: Int): OhttpVerifiedKey {
-        val headers = profile.keyFetchHeaders + FIXED_GET_HEADERS + traceHeaders(profile.traceOnKeyFetch)
+    private suspend fun fetchFromRelay(
+        signedConfigUrl: String,
+        timeoutMs: Int,
+    ): OhttpVerifiedKey {
+        // The preset's list as it is: the same headers every client of the native core sends.
+        val headers = profile.keyFetchHeaders + traceHeaders(profile.traceOnKeyFetch)
         val json = sender.get(signedConfigUrl, headers, timeoutMs)
         val verified = codec.verifyKeyConfig(gatewayHost, json, currentSeconds())
         logger("OHTTP key config fetched and verified from relay")
@@ -166,8 +277,8 @@ internal class OhttpTransport(
      * fetch or verification fails. Queries each resolver in order (Cloudflare, then Google), parses
      * the DoH JSON response to extract the signed envelope, and verifies it. Returns the verified
      * key, or null if all resolvers fail or the key fetch's [deadline] (shared with the relay fetch)
-     * is up before a resolver is tried. A relay pause begun meanwhile (another request's 429) holds
-     * the resolvers too.
+     * is up before a resolver is tried. A pause of the stable relay begun meanwhile (another request's
+     * 429) holds the resolvers too.
      */
     private suspend fun tryDnsFallback(deadline: CallDeadline): OhttpVerifiedKey? {
         for (resolver in codec.dohResolvers()) {
@@ -192,9 +303,9 @@ internal class OhttpTransport(
         val dohUrl = codec.dohQueryUrl(resolver, gatewayHost)
         // The relay fetch's headers, with the DoH `Accept` in place of the relay's.
         val headers =
-            listOf("Accept" to "application/dns-json") +
-                profile.keyFetchHeaders.filterNot { (name, _) -> name.equals("Accept", ignoreCase = true) } +
-                FIXED_GET_HEADERS
+            profile.keyFetchHeaders.map { (name, value) ->
+                if (name.equals("Accept", ignoreCase = true)) name to DOH_MEDIA_TYPE else name to value
+            }
         val dohBody = sender.get(dohUrl, headers, timeoutMs)
         val envelope = codec.envelopeFromDohJson(dohBody, gatewayHost)
         return codec.verifyKeyConfig(gatewayHost, envelope, currentSeconds())
@@ -203,11 +314,12 @@ internal class OhttpTransport(
     /**
      * Performs one OHTTP call: [roundTripOnce], and once more (sealed afresh) when the gateway
      * refused the request as stale, an inner 400 with `ohttp-freshness: rejected` ("Request
-     * freshness" in the ZIP). That response carried the gateway clock, which the codec has
-     * already learned, so the second attempt is stamped right even on a device whose clock is off.
-     * Never more than one such retry. One call makes at most four relay POSTs (one freshness
-     * retry × one key-refresh retry each); [timeoutMs] bounds the whole call, every post and key
-     * fetch getting what is left of it.
+     * freshness" in the ZIP), a sealed answer of the gateway saying that it did not forward the request.
+     * That response carried the gateway clock, which the codec has already learned, so the second attempt
+     * is stamped right even on a device whose clock is off. Never more than one such retry. Nothing else
+     * is sent again once anything was sent: an outer 400/422 drops the cached key for the next call and
+     * fails this one. [timeoutMs] bounds the whole call, every post and key fetch getting what is left of
+     * it.
      */
     suspend fun roundTrip(
         request: OhttpCodecRequest,
@@ -272,66 +384,79 @@ internal class OhttpTransport(
         retryStale: Boolean,
     ): Boolean {
         val phases = OhttpTiming.phases("stream")
-        val first = keyConfig(timeoutMs = deadline.remainingMs())
+        val key = keyConfig(timeoutMs = deadline.remainingMs())
         phases?.mark("keyConfig")
-        exchangeStreaming(first, request, deadline.remainingMs(), FIRST_ATTEMPT, sink, retryStale, phases)
-            ?.let { return it }
-        logger("OHTTP gateway rejected the request; refreshing the key config and retrying")
-        val key = keyConfig(forceRefresh = true, timeoutMs = deadline.remainingMs())
-        phases?.mark("keyConfig refreshed")
-        return exchangeStreaming(key, request, deadline.remainingMs(), RETRY_ATTEMPT, sink, retryStale, phases)
-            ?: throw OhttpException("OHTTP gateway rejected the request again after a key config refresh")
+        return throughRelay(key, request, deadline) { relay, timeoutMs, sealed ->
+            exchangeStreaming(key, sealed, relay, timeoutMs, sink, retryStale, phases)
+        }
     }
 
     /**
-     * [exchange] for [stream]: null if the gateway asked for a new key configuration, else whether
-     * the answer went to [sink] (false: a freshness refusal held back). The opener and the decoder are
-     * spent or freed whichever way this ends.
+     * [exchange] for [stream]: whether the answer went to [sink] (false: a freshness refusal held back).
+     * The opener and the decoder are spent or freed whichever way this ends.
      */
-    @Suppress("LongParameterList")
+    @Suppress("LongParameterList", "ThrowsCount")
     private suspend fun exchangeStreaming(
         key: ByteArray,
-        request: OhttpCodecRequest,
+        sealed: OhttpSealedRequest,
+        relay: OhttpRelayChoice,
         timeoutMs: Int,
-        attempt: Int,
         sink: OhttpResponseSink,
         retryStale: Boolean,
         phases: OhttpTiming.Phases? = null,
-    ): Boolean? {
-        RelayBackoff.check(backoffKey, codec = codec)
-        phases?.mark("backoffCheck")
-        val sealed = codec.encapsulate(key, request)
+    ): Boolean {
         val trace = traceHeaders(true)
         phases?.mark("encapsulate ${sealed.body.size} bytes${trace.traceSuffix()}")
         return sealed.opener.use { opener ->
             // Set once the sender has handed the body of a 200 over: from then on a failure is the
             // decoder's or the sink's, not the relay's refusal, whatever status it may carry.
             var reading = false
+            val guarded = GuardedSink(sink)
+            val sentAt = System.nanoTime()
             try {
                 val delivered =
                     sender.postStreaming(
-                        relayUrl,
+                        relay.url,
                         sealed.body,
-                        profile.postHeaders + USER_AGENT_HEADER + trace,
+                        profile.postHeaders + trace,
                         timeoutMs,
                     ) { body ->
                         reading = true
                         phases?.mark("sender handed the body over")
-                        opener.openStream(HTTP_OK, null, attempt).use { decoder ->
-                            pump(body, decoder, sink, retryStale)
+                        opener.openStream(HTTP_OK, null, FIRST_ATTEMPT).use { decoder ->
+                            pump(body, decoder, guarded, retryStale)
                         }
                     }
                 phases?.mark("body read to its end")
+                // A freshness refusal held back (`delivered` false) is a sealed answer that completed, too.
+                reportSuccess(relay, sentAt)
                 delivered
             } catch (e: OhttpException) {
-                if (reading) throw e
-                phases?.mark("sender refused HTTP ${e.httpStatus}")
-                RelayBackoff.noteIfRateLimited(backoffKey, e, codec)
+                if (reading) throw failedRead(relay, sentAt, timeoutMs, e, guarded)
                 // Only the sender's refusal of a non-200 carries a status; the opener is unspent then.
-                val status = e.httpStatus ?: throw e
-                refusal(opener.open(status, null, ByteArray(0), attempt), e)
+                val status = e.httpStatus ?: throw failedPost(relay, sentAt, timeoutMs, e)
+                phases?.mark("sender refused HTTP $status")
+                refused(relay, sentAt, key, e, opener.open(status, null, ByteArray(0), FIRST_ATTEMPT))
+            } catch (e: IOException) {
+                if (reading) throw failedRead(relay, sentAt, timeoutMs, e, guarded)
+                throw failedPost(relay, sentAt, timeoutMs, e)
             }
         }
+    }
+
+    /**
+     * The failure [error] while the sealed answer of the post through [relay] was read, reported as the
+     * relay's unless the sink ([guarded]) threw it or the caller was cancelled.
+     */
+    private suspend fun failedRead(
+        relay: OhttpRelayChoice,
+        sentAt: Long,
+        timeoutMs: Int,
+        error: IOException,
+        guarded: GuardedSink,
+    ): IOException {
+        if (!guarded.failed && currentCoroutineContext().isActive) reportFailureOf(relay, sentAt, timeoutMs, error)
+        return error
     }
 
     /**
@@ -355,7 +480,9 @@ internal class OhttpTransport(
                     decoder.finish()
                 } else {
                     read += n
-                    if (cap >= 0 && read > cap) throw OhttpException("Response exceeded the $cap byte limit")
+                    if (cap >= 0 && read > cap) {
+                        throw OhttpResponseTooLargeException("Response exceeded the $cap byte limit")
+                    }
                     decoder.push(buffer.copyOf(n))
                 }
             val head = events.head
@@ -369,84 +496,238 @@ internal class OhttpTransport(
     }
 
     /**
-     * Performs one OHTTP round trip. When the relay or gateway rejects the sealed request as
-     * unreadable (outer HTTP 400 or 422, which handles gateway key rotation), the key configuration
-     * is refetched and the request is **sealed afresh** and sent once more: the gateway answers a
-     * repeated nonce with 409, so a ciphertext is never posted twice. One call makes at most two
-     * relay POSTs (one key-refresh retry), within [deadline].
+     * Performs one OHTTP round trip: one sealing and one post, through the relay chosen for it
+     * ([throughRelay]). An outer 400 or 422 (the gateway could not open the request, a key rotation among
+     * others) drops the cached key, so that the next call fetches it afresh, and fails this call with that
+     * status: an outer status, which anything between the client and the gateway can write, does not prove
+     * that the request did not run, so it is never sent again.
      */
     private suspend fun roundTripOnce(
         request: OhttpCodecRequest,
         deadline: CallDeadline,
     ): OhttpCodecResponse {
         val phases = OhttpTiming.phases("roundTrip")
-        val first = keyConfig(timeoutMs = deadline.remainingMs())
+        val key = keyConfig(timeoutMs = deadline.remainingMs())
         phases?.mark("keyConfig")
-        exchange(first, request, deadline.remainingMs(), FIRST_ATTEMPT, phases)
-            ?.let { return it }
-        logger("OHTTP gateway rejected the request; refreshing the key config and retrying")
-        val key = keyConfig(forceRefresh = true, timeoutMs = deadline.remainingMs())
-        phases?.mark("keyConfig refreshed")
-        return exchange(key, request, deadline.remainingMs(), RETRY_ATTEMPT, phases)
-            ?: throw OhttpException("OHTTP gateway rejected the request again after a key config refresh")
+        return throughRelay(key, request, deadline) { relay, timeoutMs, sealed ->
+            exchange(key, sealed, relay, timeoutMs, phases)
+        }
     }
 
     /**
-     * One sealing and one post. Returns the response, or null if the gateway asked for a new key
-     * configuration. The opener is spent by [OhttpResponseOpener.open] or freed here, whichever
-     * way this ends (an exception or a cancelled coroutine included).
+     * Runs [post] through the relay chosen for it: [relayUrl] with one relay, else the codec's choice for
+     * this one post. The post may move to another relay of the list once, and only when nothing was
+     * sent: the relay is paused (a `Retry-After`) before posting, or the sender marked the failure as one
+     * before the request left ([RequestNotSent]: connecting, the TLS handshake), which [post] reports by
+     * throwing [NotSent]. Never after anything was sent, and never on a failure the sender did not mark.
+     *
+     * The move is one more choice of the core ([moveTarget]), with the relay that could not take the post and
+     * the paused ones ineligible, so it follows the selector (a healthy relay before a held one) and carries the
+     * [OhttpRelayChoice.probe] of its own choice. Every post carries the probe of its own choice to its report,
+     * so that only the report of a relay's current probe ends that probe.
+     *
+     * Every post gets [request] sealed afresh to [key], and [post] spends or frees that opener. The relay is
+     * chosen only once the request can be sent (the call's time is not up, the sealing worked): a choice may
+     * make its request the relay's probe after a hold, and a probe that is never sent would keep the other
+     * requests off that relay until the probe window passes. The choice passes over the relays this transport
+     * has paused ([chooseRelay]); the pause is still checked before the post, for one begun in between.
      */
-    private suspend fun exchange(
+    @Suppress("ThrowsCount")
+    private suspend fun <T> throughRelay(
         key: ByteArray,
         request: OhttpCodecRequest,
-        timeoutMs: Int,
-        attempt: Int,
-        phases: OhttpTiming.Phases? = null,
-    ): OhttpCodecResponse? {
-        RelayBackoff.check(backoffKey, codec = codec)
-        phases?.mark("backoffCheck")
-        val sealed = codec.encapsulate(key, request)
-        val trace = traceHeaders(true)
-        phases?.mark("encapsulate ${sealed.body.size} bytes${trace.traceSuffix()}")
-        return sealed.opener.use { opener ->
-            val answer =
+        deadline: CallDeadline,
+        post: suspend (relay: OhttpRelayChoice, timeoutMs: Int, sealed: OhttpSealedRequest) -> T,
+    ): T {
+        // Set once the request moves: the relay it could not go through, and why.
+        var movedFrom: Pair<String, Throwable>? = null
+        while (true) {
+            // The call's time is checked before sealing, and the post's own time read after it.
+            deadline.remainingMs()
+            val sealed = codec.encapsulate(key, request)
+            val (timeoutMs, relay) =
                 try {
-                    sender.post(
-                        relayUrl,
-                        sealed.body,
-                        profile.postHeaders + USER_AGENT_HEADER + trace,
-                        timeoutMs,
-                    )
-                } catch (e: OhttpException) {
-                    phases?.mark("sender refused HTTP ${e.httpStatus}")
-                    RelayBackoff.noteIfRateLimited(backoffKey, e, codec)
-                    // The senders only return the body of a 200, and throw the relay's other
-                    // statuses: let the opener decide whether this one asks for a new key.
-                    val status = e.httpStatus ?: throw e
-                    return@use refusal(opener.open(status, null, ByteArray(0), attempt), e)
+                    deadline.remainingMs() to
+                        (movedFrom?.let { (from, failure) -> moveTarget(from) ?: throw failure } ?: chooseRelay())
+                } catch (
+                    @Suppress("TooGenericExceptionCaught") e: Throwable
+                ) {
+                    // Not posted: the native opener is freed here, never left behind.
+                    sealed.opener.close()
+                    throw e
                 }
-            phases?.mark("sender returned ${answer.size} bytes")
-            interpret(opener.open(HTTP_OK, null, answer, attempt))
+            val failure =
+                pauseOf(relay.url)?.also { sealed.opener.close() } ?: try {
+                    return post(relay, timeoutMs, sealed)
+                } catch (e: NotSent) {
+                    e.error
+                }
+            val canMove =
+                movedFrom == null &&
+                    currentCoroutineContext().isActive &&
+                    deadline.remainingMsOrNull() != null &&
+                    relays.any { it != relay.url && !isPaused(it) }
+            if (!canMove) throw failure
+            logger("OHTTP request not sent through its relay; moving it to another relay of the list")
+            movedFrom = relay.url to failure
         }
     }
 
-    private fun refusal(
-        completion: OhttpCompletion,
+    /**
+     * The relay of one post: [relayUrl] with one relay, else the codec's fresh choice among [relays], passing
+     * over those this transport has paused itself ([RelayBackoff]: its Tor pauses, kept apart from the native
+     * table, included), so that a choice it cannot use never spends a relay's probe. When no relay of the list
+     * can take the request now, the request fails here, nothing sent: with the pause of a relay if one is
+     * paused, else as no relay available. A relay outside this transport's list fails closed the same way.
+     *
+     * A choice may make its request the relay's probe after a hold. A probe can still be abandoned without a
+     * report: the request moves off the relay because the relay was found paused just before the post, or the
+     * caller is cancelled before the post. The selector then lets the next probe through once its probe window
+     * passes; no request is sent twice for it.
+     */
+    private fun chooseRelay(): OhttpRelayChoice {
+        if (!severalRelays) return OhttpRelayChoice(relayUrl, OhttpRelayChoice.NO_PROBE)
+        val paused = relays.filter(::isPaused).toSet()
+        val chosen = codec.chooseRelayWhere(gatewayHost, paused)
+        if (chosen == null) {
+            throw relays.firstNotNullOfOrNull(::pauseOf)
+                ?: OhttpException("No relay of the list can take the request now; nothing was sent")
+        }
+        return ofThisList(chosen)
+    }
+
+    /**
+     * The relay a request that could not go through [failed] moves to: one more choice of the core, with
+     * [failed] and the paused relays ineligible, taken as the core returns it with its probe. Null when none can
+     * take it now (every eligible one has its probe out).
+     */
+    private fun moveTarget(failed: String): OhttpRelayChoice? =
+        codec.chooseRelayWhere(gatewayHost, relays.filter(::isPaused).toSet() + failed)?.let(::ofThisList)
+
+    /** [choice], refused (nothing sent) when its relay is not one of this transport's list. */
+    private fun ofThisList(choice: OhttpRelayChoice): OhttpRelayChoice {
+        if (choice.url !in relays) {
+            throw OhttpException("The relay chosen is not one of this transport's relays; nothing was sent")
+        }
+        return choice
+    }
+
+    /** The refusal of a post through [relay] while it is paused, or null. */
+    private fun pauseOf(relay: String): Throwable? =
+        runCatching { RelayBackoff.check(backoffKeyOf(relay), codec = codec) }.exceptionOrNull()
+
+    private fun isPaused(relay: String): Boolean = pauseOf(relay) != null
+
+    /**
+     * One post of [sealed] through [relay]. The opener is spent by [OhttpResponseOpener.open] or
+     * freed here, whichever way this ends (an exception or a cancelled coroutine included).
+     */
+    @Suppress("ThrowsCount")
+    private suspend fun exchange(
+        key: ByteArray,
+        sealed: OhttpSealedRequest,
+        relay: OhttpRelayChoice,
+        timeoutMs: Int,
+        phases: OhttpTiming.Phases? = null,
+    ): OhttpCodecResponse {
+        val trace = traceHeaders(true)
+        phases?.mark("encapsulate ${sealed.body.size} bytes${trace.traceSuffix()}")
+        return sealed.opener.use { opener ->
+            val sentAt = System.nanoTime()
+            val answer =
+                try {
+                    sender.post(
+                        relay.url,
+                        sealed.body,
+                        profile.postHeaders + trace,
+                        timeoutMs,
+                    )
+                } catch (e: OhttpException) {
+                    // The senders only return the body of a 200, and throw the relay's other statuses: let
+                    // the opener decide whether this one asks for a new key.
+                    val status = e.httpStatus ?: throw failedPost(relay, sentAt, timeoutMs, e)
+                    phases?.mark("sender refused HTTP $status")
+                    refused(relay, sentAt, key, e, opener.open(status, null, ByteArray(0), FIRST_ATTEMPT))
+                } catch (e: IOException) {
+                    throw failedPost(relay, sentAt, timeoutMs, e)
+                }
+            phases?.mark("sender returned ${answer.size} bytes")
+            val completion =
+                try {
+                    opener.open(HTTP_OK, null, answer, FIRST_ATTEMPT)
+                } catch (e: OhttpException) {
+                    reportFailureOf(relay, sentAt, timeoutMs, e)
+                    throw e
+                }
+            interpret(completion, relay, sentAt)
+        }
+    }
+
+    /**
+     * The relay's refusal [refused] of the post through [relay] (sent at [sentAt], sealed to [key]), as
+     * the opener classified it ([completion]): noted as the relay's pause or failure where it is one, and
+     * thrown. A [OhttpCompletion.RefetchKeyConfig] drops [key] from the cache first (if it is still the
+     * cached one), so that the next request fetches the key configuration afresh; this one is not sent
+     * again.
+     */
+    private fun refused(
+        relay: OhttpRelayChoice,
+        sentAt: Long,
+        key: ByteArray,
         refused: OhttpException,
-    ): Nothing? =
-        when (completion) {
-            OhttpCompletion.RefetchKeyConfig -> null
-            else -> throw refused
+        completion: OhttpCompletion,
+    ): Nothing {
+        val status = checkNotNull(refused.httpStatus)
+        RelayBackoff.noteIfRateLimited(backoffKeyOf(relay.url), refused, codec)
+        if (severalRelays && codec.relayStatusFailsOver(status)) reportFailure(relay, sentAt)
+        // A refusal about the request itself: the relay answered (its probe ends), and the request is not
+        // sent again.
+        if (severalRelays && codec.relayStatusAnswered(status)) {
+            codec.noteRelayAnswered(relay.url, relay.probe)
+        }
+        if (completion == OhttpCompletion.RefetchKeyConfig) {
+            dropKey(key)
+            logger("OHTTP gateway could not open the request (HTTP $status); the next request fetches the key config")
+        }
+        throw refused
+    }
+
+    /**
+     * Drops [key] from the cache if it is still the cached one (another request may have fetched a newer one),
+     * and moves the cache generation on unless a different key is cached.
+     */
+    private fun dropKey(key: ByteArray) =
+        synchronized(lock) {
+            val cached = cachedKey
+            // Another request installed a newer key meanwhile: it stays.
+            if (cached != null && !cached.contentEquals(key)) return@synchronized
+            if (cached != null) {
+                if (profile.dropBeforeRefetch) {
+                    cachedKey = null
+                    cachedExpiry = null
+                } else {
+                    refetchDue = true
+                }
+            }
+            // A fetch that began before this drop (a refresh that already emptied the cache included) may bring
+            // the rejected key back: it installs nothing.
+            cacheGeneration++
         }
 
-    private fun interpret(completion: OhttpCompletion): OhttpCodecResponse? =
+    @Suppress("ThrowsCount")
+    private fun interpret(
+        completion: OhttpCompletion,
+        relay: OhttpRelayChoice,
+        sentAt: Long,
+    ): OhttpCodecResponse =
         when (completion) {
             is OhttpCompletion.Response -> {
+                reportSuccess(relay, sentAt)
                 completion.response
             }
 
             OhttpCompletion.RefetchKeyConfig -> {
-                null
+                throw OhttpException("The relay's answer asked for a new key configuration")
             }
 
             is OhttpCompletion.Refused -> {
@@ -457,9 +738,58 @@ internal class OhttpTransport(
             }
 
             is OhttpCompletion.WrongMediaType -> {
+                reportFailure(relay, sentAt)
                 throw OhttpException("Relay answered ${completion.contentType}, not $RESPONSE_MEDIA_TYPE")
             }
         }
+
+    /**
+     * The failure [error] of the post through [relay] before any answer, reported as the relay's where it is
+     * one, and returned as [throughRelay] takes it: wrapped in [NotSent] when nothing was sent.
+     */
+    private suspend fun failedPost(
+        relay: OhttpRelayChoice,
+        sentAt: Long,
+        timeoutMs: Int,
+        error: IOException,
+    ): Throwable {
+        // Cancelling the caller closes the exchange, which OkHttp reports as an I/O failure: not the relay's.
+        if (!currentCoroutineContext().isActive) return error
+        reportFailureOf(relay, sentAt, timeoutMs, error)
+        return if (error.wasNotSent()) NotSent(error) else error
+    }
+
+    /**
+     * Reports [error] of the post through [relay] as the relay's failure, unless it is not the relay's: a size
+     * limit of this client, or a timeout of a post that had less than [MIN_TIMEOUT_TO_BLAME_MS] (the caller's
+     * own short deadline).
+     */
+    private fun reportFailureOf(
+        relay: OhttpRelayChoice,
+        sentAt: Long,
+        timeoutMs: Int,
+        error: IOException,
+    ) {
+        val notTheRelays =
+            error is OhttpResponseTooLargeException ||
+                error is OhttpRequestTooLargeException ||
+                (error is SocketTimeoutException && timeoutMs < MIN_TIMEOUT_TO_BLAME_MS)
+        if (!notTheRelays) reportFailure(relay, sentAt)
+    }
+
+    private fun reportFailure(
+        relay: OhttpRelayChoice,
+        sentAt: Long,
+    ) {
+        if (severalRelays) codec.noteRelayFailure(relay.url, System.nanoTime() - sentAt, relay.probe)
+    }
+
+    private fun reportSuccess(
+        relay: OhttpRelayChoice,
+        sentAt: Long,
+    ) {
+        if (severalRelays) codec.noteRelaySuccess(relay.url, System.nanoTime() - sentAt, relay.probe)
+    }
 
     /** The trace id header, if a trace prefix is set and [wanted]. */
     private fun traceHeaders(wanted: Boolean): List<Pair<String, String>> =
@@ -474,23 +804,24 @@ internal class OhttpTransport(
         const val TRACE_HEADER = "X-Client-Trace-Id"
         private const val MILLIS_PER_SECOND = 1000L
         private const val HTTP_OK = 200
+
+        // Every post is the first and only one of its request: none is sent again after an outer status.
         private const val FIRST_ATTEMPT = 0
-        private const val RETRY_ATTEMPT = 1
 
         private const val KEY_FETCH_TIMEOUT_MS = 15_000
+
+        // With a relay list, the key fetch through the stable relay gets half the key fetch's time, within these.
+        private const val MIN_FIRST_KEY_FETCH_MS = 3_000
+        private const val MAX_FIRST_KEY_FETCH_MS = 10_000
+
+        // A post that timed out with less time than this ran into the caller's deadline, not the relay's.
+        private const val MIN_TIMEOUT_TO_BLAME_MS = 5_000
 
         // One read of the sealed body; the gateway's chunks are 16 KiB.
         private const val READ_BUFFER_BYTES = 64 * 1024
 
-        /** Fixed, so the relay never sees the platform's default (device model, OS build). */
-        private val USER_AGENT_HEADER = listOf("User-Agent" to OhttpSender.FIXED_USER_AGENT)
-
-        /**
-         * On every GET, to the relay and to a resolver: identity encoding, so that the platform does not
-         * add an `Accept-Encoding` of its own (the post carries it through the profile), and the fixed
-         * `User-Agent`.
-         */
-        private val FIXED_GET_HEADERS = listOf("Accept-Encoding" to "identity") + USER_AGENT_HEADER
+        /** The `Accept` of a DNS-over-HTTPS query, in place of the relay fetch's. */
+        private const val DOH_MEDIA_TYPE = "application/dns-json"
     }
 }
 
@@ -684,6 +1015,63 @@ private class HealthObservingSink(
 
     private fun List<Pair<String, String>>.grpcStatus(): String? =
         firstOrNull { it.first.equals("grpc-status", ignoreCase = true) }?.second
+}
+
+/**
+ * A post failed before anything of it was sent ([error]): [OhttpTransport] may move the request to another
+ * relay. Never leaves the transport.
+ */
+private class NotSent(
+    val error: IOException,
+) : Exception(null, null, false, false)
+
+/**
+ * Whether this failure of a post came before any byte of the request was sent. Only the sender knows, so
+ * only its mark counts ([RequestNotSent]): the class of an exception proves nothing (any sender may throw a
+ * `ConnectException` for a failure of its own making), and a failure without the mark is never sent again.
+ */
+private fun IOException.wasNotSent(): Boolean = RequestNotSent.isMarked(this)
+
+/** Hands every event to [delegate] and remembers whether it threw: such a failure is not the relay's. */
+private class GuardedSink(
+    private val delegate: OhttpResponseSink,
+) : OhttpResponseSink {
+    var failed = false
+        private set
+
+    private inline fun <T> guard(block: () -> T): T =
+        try {
+            block()
+        } catch (
+            @Suppress("TooGenericExceptionCaught") e: Throwable
+        ) {
+            failed = true
+            throw e
+        }
+
+    override fun onHead(
+        status: Int,
+        headers: List<Pair<String, String>>,
+    ) = guard { delegate.onHead(status, headers) }
+
+    override fun onData(bytes: ByteArray) = guard { delegate.onData(bytes) }
+
+    override fun onTrailers(trailers: List<Pair<String, String>>) = guard { delegate.onTrailers(trailers) }
+
+    override fun onEnd() = guard { delegate.onEnd() }
+}
+
+/**
+ * Marks the failures of an exchange that came before any byte of its request was sent (connecting, the TLS
+ * handshake), so that the transport may move the request to another relay. A sender adds the mark; the
+ * exception's type is unchanged.
+ */
+internal object RequestNotSent {
+    private class Mark : Exception("the request was not sent", null, false, false)
+
+    fun mark(error: Throwable) = error.addSuppressed(Mark())
+
+    fun isMarked(error: Throwable): Boolean = error.suppressedExceptions.any { it is Mark }
 }
 
 private const val HTTP_BAD_REQUEST = 400

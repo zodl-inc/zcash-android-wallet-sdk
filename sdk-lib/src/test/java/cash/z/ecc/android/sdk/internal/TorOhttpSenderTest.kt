@@ -6,6 +6,7 @@ import cash.z.ecc.android.sdk.internal.model.TorHttpCancelledException
 import cash.z.ecc.android.sdk.internal.model.TorHttpTimeoutException
 import cash.z.ecc.android.sdk.internal.model.TorHttpTransportException
 import co.electriccoin.lightwallet.client.OhttpException
+import co.electriccoin.lightwallet.client.OhttpResponseTooLargeException
 import co.electriccoin.lightwallet.client.OhttpSender
 import kotlinx.coroutines.runBlocking
 import org.junit.Test
@@ -164,9 +165,9 @@ class TorOhttpSenderTest {
         }
 
     @Test
-    fun `422 ohttp-key response carries status and problem body`(): Unit =
+    fun `422 ohttp-key response carries status and the size of the problem body, not its text`(): Unit =
         runBlocking {
-            val problem = """{"type":"https://zodl.com/problems/ohttp-key","status":422}"""
+            val problem = """{"type":"https://example.com/problems/ohttp-key","status":422}"""
             val transport = FakeTransport { jniResponse(422, problem.toByteArray()) }
 
             val thrown =
@@ -174,10 +175,11 @@ class TorOhttpSenderTest {
                     TorOhttpSender(transport).post("https://relay.example/relay", byteArrayOf(), emptyList(), 1_000)
                 }
 
-            // OhttpTransport asks the native core about this status to decide on a key refresh; the
-            // problem body is only quoted in the message.
+            // OhttpTransport asks the native core about this status to decide on a key refresh; of the
+            // problem body the message gives the size only, since its text is whatever the relay sent.
             assertEquals(422, thrown.httpStatus)
-            assertTrue(assertNotNull(thrown.message).contains("ohttp-key", ignoreCase = true))
+            assertTrue(assertNotNull(thrown.message).endsWith(": <${problem.length} bytes>"))
+            assertTrue(!assertNotNull(thrown.message).contains("ohttp-key", ignoreCase = true))
         }
 
     @Test
@@ -203,7 +205,7 @@ class TorOhttpSenderTest {
         }
 
     @Test
-    fun `non-200 GET response carries status and body`(): Unit =
+    fun `non-200 GET response carries status and the size of its body, not its text`(): Unit =
         runBlocking {
             val transport = FakeTransport { jniResponse(503, "unavailable".toByteArray()) }
 
@@ -213,7 +215,8 @@ class TorOhttpSenderTest {
                 }
 
             assertEquals(503, thrown.httpStatus)
-            assertTrue(assertNotNull(thrown.message).contains("unavailable"))
+            assertTrue(assertNotNull(thrown.message).endsWith(": <11 bytes>"))
+            assertTrue(!assertNotNull(thrown.message).contains("unavailable"))
         }
 
     @Test
@@ -228,6 +231,28 @@ class TorOhttpSenderTest {
             assertEquals(
                 oversized.size,
                 TorOhttpSender(transport).post("https://relay.example/relay", byteArrayOf(), emptyList(), 1_000).size
+            )
+        }
+
+    @Test
+    fun `a sealed answer past the cap is a size error of this client, not a body cut short`(): Unit =
+        runBlocking {
+            fun sixAndSix() = FakeTransport(chunks = listOf({ ByteArray(6) }, { ByteArray(6) })) { jniResponse(200) }
+
+            // Cut at the cap, the answer would only fail to open, which counts against the relay; a size
+            // error is the client's own limit and never does.
+            assertFailsWith<OhttpResponseTooLargeException> {
+                TorOhttpSender(sixAndSix(), maxSealedResponseBytes = 10).post(RELAY, byteArrayOf(), emptyList(), 1_000)
+            }
+            assertFailsWith<OhttpResponseTooLargeException> {
+                TorOhttpSender(sixAndSix(), maxSealedResponseBytes = 10)
+                    .postStreaming(RELAY, byteArrayOf(), emptyList(), 1_000) { it.readBytes() }
+            }
+            assertEquals(
+                12,
+                TorOhttpSender(sixAndSix(), maxSealedResponseBytes = 12)
+                    .post(RELAY, byteArrayOf(), emptyList(), 1_000)
+                    .size
             )
         }
 
@@ -279,7 +304,8 @@ class TorOhttpSenderTest {
 
             assertEquals(429, thrown.httpStatus)
             assertEquals(12L, thrown.retryAfterSeconds)
-            assertTrue(assertNotNull(thrown.message).contains("slow down"))
+            assertTrue(assertNotNull(thrown.message).endsWith(": <9 bytes>"))
+            assertTrue(!assertNotNull(thrown.message).contains("slow down"))
         }
 
     @Test

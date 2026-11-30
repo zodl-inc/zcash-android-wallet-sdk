@@ -446,7 +446,8 @@ internal class OhttpTransport(
 
     /**
      * The failure [error] while the sealed answer of the post through [relay] was read, reported as the
-     * relay's unless the sink ([guarded]) threw it or the caller was cancelled.
+     * relay's unless the sink ([guarded]) threw it, the caller was cancelled, or it is a timeout: the caller's
+     * deadline on the whole body, which the native client does not hold against the relay either.
      */
     private suspend fun failedRead(
         relay: OhttpRelayChoice,
@@ -455,7 +456,10 @@ internal class OhttpTransport(
         error: IOException,
         guarded: GuardedSink,
     ): IOException {
-        if (!guarded.failed && currentCoroutineContext().isActive) reportFailureOf(relay, sentAt, timeoutMs, error)
+        val callersDeadline = error is SocketTimeoutException
+        if (!guarded.failed && !callersDeadline && currentCoroutineContext().isActive) {
+            reportFailureOf(relay, sentAt, timeoutMs, error)
+        }
         return error
     }
 

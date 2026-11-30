@@ -9,14 +9,6 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [8.2.0] - 2026-11-30
 
-### Changed
-- `Synchronizer.progress` on the Slipstream synchronizer now climbs from 0 to 100% during a catch-up of more than 100
-  blocks. Before, it read a constant 100% for the whole catch-up of a wallet that was synced when it was last closed.
-  It can still read 100% after the engine opens (a new synchronizer, for example after a restart) until the engine's
-  first scheduling round, then drops to a low number, and it can start again from 0 for the next catch-up, so a client
-  must not assume the value only rises. A catch-up of 100
-  blocks or fewer, a restore and an import are unchanged. It comes with `zodl-slipstream` 0.7.0.
-
 ### Added
 - `VotingSdk.deriveRoundId(createdAtHeight, snapshotBlockhash, proposalsHash, voteEndTime, nullifierImtRoot,
   ncRoot)` recomputes a vote round id the way the vote chain derives it (Poseidon over the round's creation height,
@@ -30,7 +22,8 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first relay is the stable one: `OhttpCodec.relayUrlFor` returns it, and it identifies the route for health and
   the relay pause of the DNS fallback. Every request is posted to the relay `zodl-ohttp-client` chooses for it
   (each relay an equal share; a relay that failed lately or is paused by a `Retry-After` is passed over), and its
-  outcome is reported back. The signed key configuration is fetched through the first relay, then through the
+  outcome is reported back. A streamed answer that runs into the caller's own deadline is not counted against its
+  relay. The signed key configuration is fetched through the first relay, then through the
   others in list order, then from DNS. A request moves to another relay once, and only when nothing of it was
   sent: the relay was paused before posting, or the sender marked the failure as one before the request left
   (the direct sender does, for a failure while connecting; a sender that does not mark, the Tor one included,
@@ -73,36 +66,42 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SDK starts from one compiled list (`ohttp_hosts.rs`) until the gateway's own was fetched. The list is kept
   in memory per network, and a failed fetch keeps the list held. It is fetched only through OHTTP, on the route of the request that needs it (over Tor when that request
   rides Tor), and never refreshes by itself.
-- `OhttpUnsupportedHostException` (`co.electriccoin.lightwallet.client`): `OhttpHttpClient.execute` and
-  `executeStreaming` throw it, before anything is sent, for a host the gateway does not carry (after at most one
-  refresh of the list, which a running refresh of another caller can delay by up to 10 s). A host that is not
-  carried is never reached directly.
 - `OhttpHttpClient.refreshThirdPartyHosts()` runs one refresh of the list when one is due.
 - `OhttpCodec` gains the list's calls (`thirdPartyCarriedAuthority`, `thirdPartyRefreshBeforeRefusing`,
   `thirdPartyIsRefreshing`, `thirdPartyNoteAnswer`, `thirdPartyBeginRefresh`), with defaults that carry nothing,
   so an implementation of its own still compiles.
 
 ### Changed
+- `Synchronizer.progress` on the Slipstream synchronizer now climbs from 0 to 100% during a catch-up of more
+  than 100 blocks. Before, it read a constant 100% for the whole catch-up of a wallet that was synced when it was last
+  closed. It can still read 100% after the engine opens (a new synchronizer, for example after a restart) until the
+  engine's first scheduling round, then drops to a low number, and it can start again from 0 for the next catch-up,
+  so a client must not assume the value only rises. A catch-up of 100 blocks or fewer, a restore and an import are
+  unchanged. It comes with `zodl-slipstream` 0.7.0.
 - A voting session with Tor off and predefined servers leaves out the chain, helper, vote-tree-node and PIR
   servers the gateway's host list does not carry, and the open fails only when a kind is left without any (it
   failed when any server was not carried). Every request of the session is checked against the list again,
   after at most one refresh, and a `403 unknown authority` answer for a listed host asks for a refresh.
-  `VotingSdk.openRoundSession`, `VotingShareTrackingSession.run`, `syncVoteTree`,
+  `VotingDbSession.openRoundSession`, `VotingShareTrackingSession.run`, `syncVoteTree`,
   `precomputeDelegationPir`, `precomputePirProofs` and `precomputeSnapshotBundles` refresh the list first when the
   call is on that route. A voting server on a
   port other than 443, or with an `http://` URL, is refused through OHTTP. Tor-on, custom-server and OHTTP-off
   routes are unchanged.
+- `OhttpHttpClient.execute` and `executeStreaming` throw `OhttpUnsupportedHostException`
+  (`co.electriccoin.lightwallet.client`), before anything is sent, for a host the gateway does not carry (after at
+  most one refresh of the list, which a running refresh of another caller can delay by up to 10 s). In 8.1.1 they
+  threw `IllegalStateException` ("No OHTTP proxy for: ...") for such a host. The vote and PIR hosts that 8.1.1
+  compiled in are now refused unless the gateway lists them. A host that is not carried is never reached directly.
 - `OhttpHttpClient.canHandle` asks the gateway's list as it is (a fixed destination, or a carried host on `https`
   and port 443, the only form `execute` admits) and fetches nothing.
-- `zodl-ohttp-client` 2.6.0 (relay weights, see Added; a relay weights key of the other network is refused naming
-  `relay_weights_pubkey`; no other change).
 - `zodl-ohttp-client` 2.6.0 (its CHANGELOG, sections "2.0.0" to "2.6.0"), and `zodl-slipstream` 0.7.0 (from crates.io) built on it. Every
   Zodl client now sends the OHTTP relay the same headers, so they no longer tell the relay which client sent a request: the encapsulated request carries
   `Content-Type`, `Accept`, `Accept-Encoding: identity`, `Accept-Language: en` and `User-Agent: zodl-ohttp/1`,
   and the key configuration fetch `Accept: application/json`, `Accept-Encoding: identity`, `Accept-Language: en`
   and the same `User-Agent` (the DNS-over-HTTPS lookups the same, with `Accept: application/dns-json`); both
   gain `Accept-Language: en`. The transport sends the native core's header lists (`OhttpProfileInfo`) as they
-  are instead of adding headers of its own.
+  are instead of adding headers of its own. A relay weights key of the other network is refused naming
+  `relay_weights_pubkey` (see Added).
 - `Ohttp.configure` checks relay URLs by `zodl-ohttp-client` 2.0's stricter rules and throws
   `IllegalArgumentException` for a relay on the gateway host, non-ASCII text (write a host in its `xn--` form),
   an encoded `/` or `\` (`%2F`, `%5C`), an empty path segment (`//`) or a `%` not followed by two hex digits;
@@ -139,7 +138,9 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (preparations and transfers). Only the migration broadcaster sends them, over the migration's own
   `NetworkPrivacyOptions.useTor` choice. Before, a migration transaction that stayed unmined could be
   resent over the app-wide Tor setting, so with migration Tor on and app-wide Tor off it went directly to
-  the lightwalletd server, which could link the user's IP to that pool crossing. No change at call sites.
+  the lightwalletd server, which could link the user's IP to that pool crossing. A migration transaction that a
+  server accepted and that later drops out of the mempool is therefore not sent again by the engine: it stays
+  pending until it expires. Sending it again through the migration broadcaster is planned for a later release.
 - `Synchronizer.enhanceTransaction` on the Slipstream engine now decrypts a transaction whose raw bytes the
   wallet already stores (one it created or broadcast) from those bytes, with no `GetTransaction` request.
   Before, the lookup of the exact txid used the app-wide Tor setting, so calling it right after a migration

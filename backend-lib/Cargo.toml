@@ -306,8 +306,8 @@ bip0039 = "0.12"
 base64 = "0.22"
 ed25519-dalek = "2"
 sha2 = "0.10"
-# The gateway of zodl-ohttp-client 1.0.1: the wire protocol these tests exercise is the same in
-# 2.4.0, and the gateway reads none of the outer headers. The repository is public, so no token is
+# The gateway of zodl-ohttp-client 1.0.1: the wire protocol these tests exercise is the same under
+# 2.6.0, the client this crate uses, and the gateway reads none of the outer headers. The repository is public, so no token is
 # needed.
 ohttp-gateway = { git = "https://github.com/zodl-inc/zodl-ohttp.git", rev = "98d3f87febdc005d0f5e2d5de399a1b0eabf9f85" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
@@ -348,7 +348,7 @@ crate-type = ["staticlib", "cdylib"]
 #zip321 = { git = "https://github.com/zcash/librustzcash", rev = "REPLACE_ME" }
 
 # Tor hotfix: librustzcash 0.25.0 (branch michal/zcb-0.25.0-arti-0.44) moved to Arti 0.44 (zodl-slipstream
-# has its own pin below). Arti 0.43's guard sampler
+# comes from crates.io). Arti 0.43's guard sampler
 # returns no guards while the Tor consensus omits its bandwidth-weights line, so Tor never builds a
 # circuit. Every librustzcash crate in the graph is pinned to the same revision, because they
 # depend on each other by path. Remove these pins once a librustzcash release ships Arti 0.44 or later.

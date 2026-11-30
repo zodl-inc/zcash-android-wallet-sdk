@@ -505,6 +505,40 @@ class OhttpTransportRelayListTest {
     }
 
     @Test
+    fun `the caller's deadline while a streamed answer is read is not the relay's failure`() {
+        codec.choices += relayB
+        sender.queuePostStream {
+            object : java.io.InputStream() {
+                override fun read(): Int = throw SocketTimeoutException("OHTTP exchange exceeded 90000 ms")
+            }
+        }
+
+        assertFailsWith<SocketTimeoutException> {
+            runBlocking { transport().stream(request, 90_000, RecordingSink()) }
+        }
+
+        assertEquals(listOf(relayB), posted())
+        assertTrue(codec.relayFailures.isEmpty())
+        assertTrue(codec.relaySuccesses.isEmpty())
+    }
+
+    @Test
+    fun `a streamed answer cut short by the relay is still the relay's failure`() {
+        codec.choices += relayB
+        sender.queuePostStream {
+            object : java.io.InputStream() {
+                override fun read(): Int = throw SocketException("Connection reset")
+            }
+        }
+
+        assertFailsWith<SocketException> {
+            runBlocking { transport().stream(request, 90_000, RecordingSink()) }
+        }
+
+        assertEquals(listOf(relayB), codec.relayFailures.map { it.first })
+    }
+
+    @Test
     fun `a streamed answer is reported once it completed`() {
         codec.choices += relayB
         sender.queuePostStream {

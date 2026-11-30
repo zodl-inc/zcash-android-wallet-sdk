@@ -134,6 +134,10 @@ interface VotingSdk {
      *
      * Pass [snapshotBlockhash] as the vote chain reports it (display order), not in the internal
      * byte order of a lightwalletd block id; the other order derives a different id.
+     *
+     * [createdAtHeight] is the vote chain's height, not a Zcash height, and [voteEndTime] is Unix
+     * time in seconds, not milliseconds. Another height or unit derives a different id, and a
+     * genuine round would be rejected.
      */
     @Suppress("LongParameterList")
     suspend fun deriveRoundId(

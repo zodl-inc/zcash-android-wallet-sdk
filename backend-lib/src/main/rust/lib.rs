@@ -131,6 +131,7 @@ mod migration_plan_cache;
 mod migration_send_max;
 mod ohttp;
 mod ohttp_config;
+mod ohttp_hosts;
 mod payment_uri;
 mod pczt_txid;
 mod proposal_error;

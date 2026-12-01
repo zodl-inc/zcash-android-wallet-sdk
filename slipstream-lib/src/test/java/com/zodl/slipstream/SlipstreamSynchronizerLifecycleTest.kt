@@ -358,6 +358,35 @@ class SlipstreamSynchronizerLifecycleTest {
     }
 
     @Test
+    fun enhance_transaction_with_stored_raw_decrypts_it_without_a_network_lookup() {
+        val engine = mock(SlipstreamEngine::class.java)
+        val backend = mock(Backend::class.java)
+        val walletClient = mock(CombinedWalletClient::class.java)
+        val transactionReader = mock(SlipstreamTransactionReader::class.java)
+        val synchronizer =
+            buildSynchronizer(
+                engine = engine,
+                backend = backend,
+                walletClient = walletClient,
+                transactionReader = transactionReader
+            )
+        val txId = TransactionId.new(byteArrayOf(13, 14, 15))
+        val storedRaw = byteArrayOf(16, 17, 18)
+        runBlocking {
+            `when`(transactionReader.findRawTransaction(txId.value)).thenReturn(FirstClassByteArray(storedRaw))
+        }
+
+        synchronizer.enhanceTransaction(txId)
+
+        val order = inOrder(backend, engine)
+        runBlocking {
+            order.verify(backend, timeout(TIMEOUT_MS)).decryptAndStoreTransaction(storedRaw, null)
+            order.verify(engine, timeout(TIMEOUT_MS)).notifyTxChange()
+            verify(walletClient, never()).fetchTransaction(txId.value.byteArray, ServiceMode.Direct)
+        }
+    }
+
+    @Test
     fun enhance_transaction_failure_response_sets_status_then_notifies() {
         val engine = mock(SlipstreamEngine::class.java)
         val backend = mock(Backend::class.java)
@@ -2540,7 +2569,8 @@ class SlipstreamSynchronizerLifecycleTest {
         walletBalancesOverride: MutableStateFlow<Map<AccountUuid, AccountBalance>?>? = null,
         prepareInputs: PrepareInputs? = null,
         spendService: SlipstreamSpendService = mock(SlipstreamSpendService::class.java),
-        sdkFlags: SdkFlags = SdkFlags(isTorEnabled = false, isExchangeRateEnabled = false)
+        sdkFlags: SdkFlags = SdkFlags(isTorEnabled = false, isExchangeRateEnabled = false),
+        transactionReader: SlipstreamTransactionReader = mock(SlipstreamTransactionReader::class.java)
     ): SlipstreamSynchronizer {
         `when`(engine.status).thenReturn(engineStatusOverride ?: MutableStateFlow(Synchronizer.Status.SYNCED))
         `when`(engine.progress).thenReturn(MutableStateFlow(PercentDecimal.ZERO_PERCENT))
@@ -2568,7 +2598,7 @@ class SlipstreamSynchronizerLifecycleTest {
             exchangeRateFetcher = null,
             sdkFlags = sdkFlags,
             fastestServerFetcher = mock(FastestServerFetcher::class.java),
-            transactionReader = mock(SlipstreamTransactionReader::class.java),
+            transactionReader = transactionReader,
             transactionsController = transactionsController,
             spendService = spendService,
             broadcasterImpl = mock(SlipstreamBroadcaster::class.java),

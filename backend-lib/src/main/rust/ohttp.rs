@@ -1,8 +1,7 @@
 //! JNI surface of the shared Oblivious HTTP client core (`zodl-ohttp-client`), for the Android
 //! preset (`ClientProfile::ANDROID`, profile id 1).
 //!
-//! The Kotlin transport (`OhttpTransport`) keeps the I/O, the key cache, the retry loop and the
-//! relay tables; everything protocol-shaped (key selection, signed-envelope verification,
+//! The Kotlin transport (`OhttpTransport`) keeps the I/O, the key cache and the relay loop; everything protocol-shaped (key selection, signed-envelope verification,
 //! Binary HTTP, HPKE, outer-status classification, size caps) is done here, by the core.
 //!
 //! Per request there are two native calls (a streamed answer: one more per read), plus one per
@@ -23,24 +22,34 @@
 //!   first message long before the response ends.
 //!
 //! Every attempt must call `encapsulate` again: the gateway answers a repeated nonce with 409.
+//! An outer `400`/`422` (`OUTCOME_REFETCH_KEY_CONFIG`) means: drop the kept key so that the next
+//! request fetches it afresh, and fail this one. It is never sent again.
+//!
+//! A network's relay may be a list. `nativeRelayUrlFor` is the stable first relay (gateway
+//! checks, health identity, key fetch), `nativeRelaysFor` all of them in configuration order
+//! (the key fetch's other sources), `nativeChooseRelayFor` the relay for one post, and
+//! `nativeRelayNoteFailure` / `nativeRelayNoteSuccess` / `nativeRelayNoteAnswered` report how
+//! that post went to the process-wide `RelaySelector`. `nativeChooseRelayForWhere` passes over the
+//! relays the caller cannot send to now (its own pause of a relay).
 //!
 //! Error text is only ever the fixed `Display` of a core `Error` variant (plus names of the
 //! arguments), never request or response content.
 
 use std::ptr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use jni::{
     JNIEnv,
     objects::{JByteArray, JClass, JObject, JString, JValue},
-    sys::{JNI_FALSE, JNI_TRUE, jint, jlong, jobject, jstring},
+    sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong, jobject, jobjectArray, jstring},
 };
 use zodl_ohttp_client::{
     BhttpRequest, ChunkedResponseDecoder, ChunkedResponseOpener, ClientProfile, Error, Field,
-    KEY_BYTES, KeyConfig, Network, OhttpNetworks, OuterOutcome, OuterResponse, ResponseEvent,
-    SizeGuard, check_size, classify_outer_response, encapsulate_chunked_request, pack_fields,
-    signed_config_url, unpack_fields, verify_signed_config, verify_signed_config_with,
+    KEY_BYTES, KeyConfig, Network, OhttpNetworks, OuterOutcome, OuterResponse, RelayProbe,
+    RelaySelector, ResponseEvent, SizeGuard, check_size, classify_outer_response,
+    encapsulate_chunked_request, pack_fields, signed_config_url, unpack_fields,
+    verify_signed_config, verify_signed_config_with,
 };
 
 use crate::ohttp_config::installed_networks;
@@ -58,6 +67,7 @@ const JNI_OHTTP_SEALED: &str = "cash/z/ecc/android/sdk/internal/model/JniOhttpSe
 const JNI_OHTTP_OUTCOME: &str = "cash/z/ecc/android/sdk/internal/model/JniOhttpOutcome";
 const JNI_OHTTP_PROFILE: &str = "cash/z/ecc/android/sdk/internal/model/JniOhttpProfile";
 const JNI_OHTTP_STREAM_EVENTS: &str = "cash/z/ecc/android/sdk/internal/model/JniOhttpStreamEvents";
+const JNI_RELAY_CHOICE: &str = "cash/z/ecc/android/sdk/internal/model/JniRelayChoice";
 
 // What failed, as the `kind` of `JniOhttpException`. Mirrored by `RustOhttpTool.kt`.
 const KIND_OTHER: jint = 0;
@@ -482,7 +492,7 @@ fn profile_info(profile: &ClientProfile) -> Result<ProfileInfo, Failure> {
         |limit: Option<usize>| limit.map_or(-1, |n| jlong::try_from(n).unwrap_or(jlong::MAX));
     Ok(ProfileInfo {
         post_headers: fields(profile.headers.relay_post(None))?,
-        key_fetch_headers: fields(profile.headers.key_fetch(None))?,
+        key_fetch_headers: fields(profile.headers.key_fetch_signed(None))?,
         max_sealed_response: limit(profile.limits.max_sealed_response_bytes),
         max_key_config: limit(profile.limits.max_key_config_bytes),
         cache_refresh_margin_secs: jlong::try_from(profile.cache.refresh_margin_secs)
@@ -794,9 +804,10 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustOhttpTool_signedC
     unwrap_exc_or(&mut env, res, ptr::null_mut())
 }
 
-/// Returns the relay URL for a given gateway host, or null if the host is not the gateway of a
-/// network the installed configuration turns on (OHTTP unavailable for it). There are no
-/// built-in values: the app installs them (`ohttp_config.rs`).
+/// Returns the relay URL for a given gateway host, in its canonical form
+/// (`OhttpConfig::relay_url`), or null if the host is not the gateway of a network the installed
+/// configuration turns on (OHTTP unavailable for it). There are no built-in values: the app
+/// installs them (`ohttp_config.rs`).
 #[unsafe(no_mangle)]
 pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustOhttpTool_nativeRelayUrlFor<
     'local,
@@ -813,6 +824,292 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustOhttpTool_nativeR
         }
     });
     unwrap_exc_or(&mut env, res, ptr::null_mut())
+}
+
+/// The relays of the network whose gateway is `gateway_host`, canonical and in configuration
+/// order: the first is `relay_for(gateway_host)`, the stable relay, and the others are where
+/// its signed key configuration is fetched when it fails there. Empty when the host is the
+/// gateway of no configured network.
+fn relays_of(networks: &OhttpNetworks, gateway_host: &str) -> Vec<String> {
+    networks
+        .network_of_host(gateway_host)
+        .and_then(|network| networks.get(network))
+        .map(|config| {
+            config
+                .relays()
+                .iter()
+                .map(|relay| relay.url().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The instant a request was sent, `sent_nanos_ago` before `now`. The JVM measures the age on
+/// its own monotonic clock and passes it as it reports, so no clock is shared across the
+/// boundary; a negative age is `now`, and so is one longer than this clock can go back.
+fn sent_at(now: Instant, sent_nanos_ago: jlong) -> Instant {
+    let ago = Duration::from_nanos(u64::try_from(sent_nanos_ago).unwrap_or(0));
+    now.checked_sub(ago).unwrap_or(now)
+}
+
+/// How one request posted through a relay went, as the relay selector is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayOutcome {
+    /// The sealed answer completed: ends that relay's hold.
+    Success,
+    /// The relay failed: holds it out of the choice (only where its list has another relay).
+    Failure,
+    /// An outer status about the request itself (`relay_status_answered`): the relay answered,
+    /// which ends its probe after a hold, neither a success nor a failure.
+    Answered,
+}
+
+/// The `RelayProbe` whose raw bits the JVM holds as a `long` (the same 64 bits, never a new value).
+fn probe_from_jni(raw: jlong) -> RelayProbe {
+    RelayProbe::from_raw(raw as u64)
+}
+
+/// The raw bits of `probe` as the JVM holds them: a `long` with the same 64 bits.
+fn probe_to_jni(probe: RelayProbe) -> jlong {
+    probe.to_raw() as jlong
+}
+
+/// Reports `outcome` of one request posted through `relay_url` with the `RelayProbe` of its
+/// choice, sent `sent_nanos_ago` before now, to `selector`. Only the report of a relay's current
+/// probe ends that probe; with `RelayProbe::NONE`, the report counts as one without a probe.
+fn note_relay_outcome(
+    selector: &RelaySelector,
+    relay_url: &str,
+    outcome: RelayOutcome,
+    sent_nanos_ago: jlong,
+    probe: RelayProbe,
+) {
+    let sent_at = sent_at(Instant::now(), sent_nanos_ago);
+    match outcome {
+        RelayOutcome::Success => selector.note_success_of_probe(relay_url, sent_at, probe),
+        RelayOutcome::Failure => selector.note_failure_of_probe(relay_url, sent_at, probe),
+        RelayOutcome::Answered => selector.note_answered_of(relay_url, probe),
+    }
+}
+
+/// The relay to post one request to the gateway `gateway_host` through
+/// (`OhttpNetworks::choose_relay_for_where`), passing over the relays in `ineligible`, which the
+/// caller cannot send to now (its own pause of a relay, which the selector does not see): such a
+/// relay is never returned and never let through as the probe after its hold. `None` when no
+/// eligible relay can take the request now, or the host is not a configured gateway. The
+/// `RelayProbe` goes with the request to its report.
+fn choose_relay_excluding<'a>(
+    networks: &'a OhttpNetworks,
+    gateway_host: &str,
+    ineligible: &[String],
+) -> Option<(&'a str, RelayProbe)> {
+    networks.choose_relay_for_where(gateway_host, |url| !ineligible.iter().any(|i| i == url))
+}
+
+/// The relays of the gateway `gateway_host` (see [`relays_of`]), as a `String[]`: empty when
+/// the host is not the gateway of a network the installed configuration turns on.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustOhttpTool_nativeRelaysFor<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    gateway_host: JString<'local>,
+) -> jobjectArray {
+    let res = catch_unwind(&mut env, |env| {
+        let gateway_host = java_string_to_rust(env, &gateway_host)?;
+        let relays = relays_of(&installed_networks(), &gateway_host);
+        let array = env.new_object_array(
+            jint::try_from(relays.len())?,
+            "java/lang/String",
+            JObject::null(),
+        )?;
+        for (i, relay) in relays.iter().enumerate() {
+            let relay = env.new_string(relay)?;
+            env.set_object_array_element(&array, jint::try_from(i)?, relay)?;
+        }
+        Ok(array.into_raw())
+    });
+    unwrap_exc_or(&mut env, res, ptr::null_mut())
+}
+
+/// The relay to post ONE request to the gateway `gateway_host` through
+/// (`OhttpNetworks::choose_relay_for`): with a relay list a fresh random choice on every call,
+/// passed on while the relay drawn is held out or paused; with one relay, that relay. Null when
+/// the host is not a configured gateway. Never a key for a cache or a connection pool.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustOhttpTool_nativeChooseRelayFor<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    gateway_host: JString<'local>,
+) -> jstring {
+    let res = catch_unwind(&mut env, |env| {
+        let gateway_host = java_string_to_rust(env, &gateway_host)?;
+        match installed_networks().choose_relay_for(&gateway_host) {
+            Some(relay_url) => Ok(env.new_string(relay_url)?.into_raw()),
+            None => Ok(ptr::null_mut()),
+        }
+    });
+    unwrap_exc_or(&mut env, res, ptr::null_mut())
+}
+
+/// Reports that the request posted through `relay_url` `sent_nanos_ago` nanoseconds ago, with the
+/// raw `RelayProbe` bits `probe` of its choice, failed at the relay
+/// (`RelaySelector::note_failure_of_probe`): no connection, a broken exchange, a
+/// status for which `relay_status_fails_over` holds, an answer that is no sealed response or
+/// does not open. The process-wide selector is the one the Slipstream engine's transport uses.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustOhttpTool_nativeRelayNoteFailure<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    relay_url: JString<'local>,
+    sent_nanos_ago: jlong,
+    probe: jlong,
+) {
+    let res = catch_unwind(&mut env, |env| {
+        let relay_url = java_string_to_rust(env, &relay_url)?;
+        note_relay_outcome(
+            RelaySelector::global(),
+            &relay_url,
+            RelayOutcome::Failure,
+            sent_nanos_ago,
+            probe_from_jni(probe),
+        );
+        Ok(())
+    });
+    unwrap_exc_or(&mut env, res, ())
+}
+
+/// Reports that the sealed answer to the request posted through `relay_url` `sent_nanos_ago`
+/// nanoseconds ago, with the raw `RelayProbe` bits `probe` of its choice, completed
+/// (`RelaySelector::note_success_of_probe`).
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustOhttpTool_nativeRelayNoteSuccess<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    relay_url: JString<'local>,
+    sent_nanos_ago: jlong,
+    probe: jlong,
+) {
+    let res = catch_unwind(&mut env, |env| {
+        let relay_url = java_string_to_rust(env, &relay_url)?;
+        note_relay_outcome(
+            RelaySelector::global(),
+            &relay_url,
+            RelayOutcome::Success,
+            sent_nanos_ago,
+            probe_from_jni(probe),
+        );
+        Ok(())
+    });
+    unwrap_exc_or(&mut env, res, ())
+}
+
+/// The relay for one post to the gateway `gateway_host`, passing over the relays of `ineligible`
+/// (a `String[]` of relay URLs the caller cannot send to now): see [`choose_relay_excluding`].
+/// `JniRelayChoice(url, probe)`, `probe` the raw bits of the choice's `RelayProbe` for the report;
+/// null when no eligible relay can take the request now: the request fails locally, nothing sent.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustOhttpTool_nativeChooseRelayForWhere<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    gateway_host: JString<'local>,
+    ineligible: jni::objects::JObjectArray<'local>,
+) -> jobject {
+    let res = catch_unwind(&mut env, |env| {
+        let gateway_host = java_string_to_rust(env, &gateway_host)?;
+        let count = env.get_array_length(&ineligible)?;
+        let mut excluded = Vec::with_capacity(usize::try_from(count)?);
+        for i in 0..count {
+            let url = JString::from(env.get_object_array_element(&ineligible, i)?);
+            excluded.push(java_string_to_rust(env, &url)?);
+            env.delete_local_ref(url)?;
+        }
+        let networks = installed_networks();
+        match choose_relay_excluding(&networks, &gateway_host, &excluded) {
+            Some((relay_url, probe)) => {
+                let url = JObject::from(env.new_string(relay_url)?);
+                Ok(env
+                    .new_object(
+                        JNI_RELAY_CHOICE,
+                        "(Ljava/lang/String;J)V",
+                        &[(&url).into(), JValue::Long(probe_to_jni(probe))],
+                    )?
+                    .into_raw())
+            }
+            None => Ok(ptr::null_mut()),
+        }
+    });
+    unwrap_exc_or(&mut env, res, ptr::null_mut())
+}
+
+/// Reports that the request posted through `relay_url` with the raw `RelayProbe` bits `probe` of
+/// its choice got an outer status about the request itself (`relay_status_answered`):
+/// `RelaySelector::note_answered_of`, which ends the relay's probe after a hold and is neither a
+/// success nor a failure. The request itself is not sent again.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustOhttpTool_nativeRelayNoteAnswered<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    relay_url: JString<'local>,
+    probe: jlong,
+) {
+    let res = catch_unwind(&mut env, |env| {
+        let relay_url = java_string_to_rust(env, &relay_url)?;
+        note_relay_outcome(
+            RelaySelector::global(),
+            &relay_url,
+            RelayOutcome::Answered,
+            0,
+            probe_from_jni(probe),
+        );
+        Ok(())
+    });
+    unwrap_exc_or(&mut env, res, ())
+}
+
+/// Whether an outer answer with `status` is a refusal about the request itself, reported with
+/// `nativeRelayNoteAnswered` (`relay_status_answered`: `400`, `409`, `413`, `415`, `422`, `426`).
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustOhttpTool_nativeRelayStatusAnswered<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    status: jint,
+) -> jboolean {
+    let res = catch_unwind(&mut env, |_| {
+        let answered = u16::try_from(status).is_ok_and(zodl_ohttp_client::relay_status_answered);
+        Ok(if answered { JNI_TRUE } else { JNI_FALSE })
+    });
+    unwrap_exc_or(&mut env, res, JNI_FALSE)
+}
+
+/// Whether an outer answer with `status` holds its relay out of the choice
+/// (`relay_status_fails_over`): `429`, any `5xx`, a redirect and the refusals that say the relay
+/// cannot deliver (`401`, `403`, `404`, `405`, `407`, `421`).
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustOhttpTool_nativeRelayStatusFailsOver<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    status: jint,
+) -> jboolean {
+    let res = catch_unwind(&mut env, |_| {
+        let fails_over =
+            u16::try_from(status).is_ok_and(zodl_ohttp_client::relay_status_fails_over);
+        Ok(if fails_over { JNI_TRUE } else { JNI_FALSE })
+    });
+    unwrap_exc_or(&mut env, res, JNI_FALSE)
 }
 
 /// The OHTTP client trace prefix a caller asked for, as this library honours it: only a build
@@ -1017,7 +1314,9 @@ mod tests {
     };
     use sha2::{Digest, Sha256};
     use std::{collections::HashMap, time::Duration};
-    use zodl_ohttp_client::{CONTENT_TYPE_CHUNKED_RES, EncodeOptions, encode_bhttp_request};
+    use zodl_ohttp_client::{
+        CONTENT_TYPE_CHUNKED_RES, EncodeOptions, RelayWeightsStatus, encode_bhttp_request,
+    };
 
     use super::*;
 
@@ -1262,11 +1561,18 @@ mod tests {
                 ),
                 (b"Accept".to_vec(), b"message/ohttp-chunked-res".to_vec()),
                 (b"Accept-Encoding".to_vec(), b"identity".to_vec()),
+                (b"Accept-Language".to_vec(), b"en".to_vec()),
+                (b"User-Agent".to_vec(), b"zodl-ohttp/1".to_vec()),
             ]
         );
         assert_eq!(
             unpack_fields(&info.key_fetch_headers).unwrap(),
-            vec![(b"Accept".to_vec(), b"application/json".to_vec())]
+            vec![
+                (b"Accept".to_vec(), b"application/json".to_vec()),
+                (b"Accept-Encoding".to_vec(), b"identity".to_vec()),
+                (b"Accept-Language".to_vec(), b"en".to_vec()),
+                (b"User-Agent".to_vec(), b"zodl-ohttp/1".to_vec()),
+            ]
         );
         assert_eq!(info.max_sealed_response, 268_435_456 + 1024 * 1024);
         assert_eq!(info.max_key_config, 65_536);
@@ -1501,7 +1807,7 @@ mod tests {
     }
 
     #[test]
-    fn an_outer_400_or_422_refetches_once_and_is_then_final() {
+    fn an_outer_400_or_422_asks_for_a_new_key_on_the_first_attempt_only() {
         for status in [400, 422] {
             let outcome = complete(
                 &android(),
@@ -1526,12 +1832,13 @@ mod tests {
             .unwrap();
             assert_eq!(outcome.kind, OUTCOME_REFUSED);
             assert_eq!(outcome.status, status);
-            assert_eq!(outcome.detail.as_deref(), Some("problem"));
+            // The size of the relay's body, never its text.
+            assert_eq!(outcome.detail.as_deref(), Some("<7 bytes>"));
         }
     }
 
     #[test]
-    fn other_outer_statuses_are_refused_with_a_bounded_detail() {
+    fn other_outer_statuses_are_refused_with_the_size_of_their_body() {
         let body = vec![b'x'; 500];
         let outcome = complete(
             &android(),
@@ -1544,7 +1851,8 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.kind, OUTCOME_REFUSED);
         assert_eq!(outcome.status, 503);
-        assert_eq!(outcome.detail.as_deref().map(str::len), Some(200));
+        // The body window is 200 bytes; the detail is their count, never their text.
+        assert_eq!(outcome.detail.as_deref(), Some("<200 bytes>"));
     }
 
     #[test]
@@ -1776,5 +2084,326 @@ mod tests {
             signed_config_url("https://relay.example", rule).unwrap(),
             "https://relay.example/ohttp-configs/signed"
         );
+    }
+
+    /// A testnet configuration whose relay value is `relay_url` (one relay or a list).
+    fn testnet_with_relays(relay_url: &str) -> OhttpNetworks {
+        let testnet = zodl_ohttp_client::OhttpConfig::new(zodl_ohttp_client::OhttpConfigParams {
+            relay_url,
+            ..crate::ohttp_config::example::TESTNET
+        })
+        .expect("valid relay list");
+        OhttpNetworks::new(None, Some(testnet)).expect("one network")
+    }
+
+    #[test]
+    fn the_relays_of_a_gateway_are_listed_in_configuration_order() {
+        let list = testnet_with_relays(
+            "https://relay-order-a.example/relay,https://relay-order-b.example/gateway",
+        );
+        assert_eq!(
+            relays_of(&list, TESTNET_HOST),
+            [
+                "https://relay-order-a.example/relay",
+                "https://relay-order-b.example/gateway"
+            ]
+        );
+        // The stable relay is the first one listed.
+        assert_eq!(
+            list.relay_for(TESTNET_HOST),
+            Some("https://relay-order-a.example/relay")
+        );
+
+        let single = testnet_with_relays("https://relay-order-single.example/relay");
+        assert_eq!(
+            relays_of(&single, TESTNET_HOST),
+            ["https://relay-order-single.example/relay"]
+        );
+        assert!(relays_of(&single, "ohttp-gateway.example").is_empty());
+        assert!(relays_of(&OhttpNetworks::default(), TESTNET_HOST).is_empty());
+    }
+
+    #[test]
+    fn one_relay_is_always_the_relay_chosen() {
+        let single = testnet_with_relays("https://relay-choice-single.example/relay");
+        for _ in 0..50 {
+            assert_eq!(
+                single.choose_relay_for(TESTNET_HOST),
+                Some("https://relay-choice-single.example/relay")
+            );
+        }
+        assert_eq!(single.choose_relay_for("lightwalletd.example"), None);
+    }
+
+    #[test]
+    fn a_reported_failure_holds_a_relay_out_of_the_choice_until_a_success() {
+        // Relay names of this test alone: the selector is process-wide.
+        let a = "https://relay-hold-a.example/relay";
+        let b = "https://relay-hold-b.example/relay";
+        let list = testnet_with_relays(&format!("{a},{b}"));
+        let draws = |n| {
+            (0..n)
+                .map(|_| list.choose_relay_for(TESTNET_HOST).unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let both = draws(200);
+        assert!(both.iter().any(|r| r == a) && both.iter().any(|r| r == b));
+
+        note_relay_outcome(
+            RelaySelector::global(),
+            a,
+            RelayOutcome::Failure,
+            0,
+            RelayProbe::NONE,
+        );
+        assert!(draws(200).iter().all(|r| r == b), "a is held out");
+
+        note_relay_outcome(
+            RelaySelector::global(),
+            a,
+            RelayOutcome::Success,
+            0,
+            RelayProbe::NONE,
+        );
+        assert!(
+            draws(200).iter().any(|r| r == a),
+            "the success ended the hold"
+        );
+    }
+
+    #[test]
+    fn a_late_success_does_not_end_a_hold_that_began_after_its_request_was_sent() {
+        let a = "https://relay-late-a.example/relay";
+        let b = "https://relay-late-b.example/relay";
+        let list = testnet_with_relays(&format!("{a},{b}"));
+
+        note_relay_outcome(
+            RelaySelector::global(),
+            a,
+            RelayOutcome::Failure,
+            0,
+            RelayProbe::NONE,
+        );
+        // Sent a second before the failure that began the hold.
+        note_relay_outcome(
+            RelaySelector::global(),
+            a,
+            RelayOutcome::Success,
+            1_000_000_000,
+            RelayProbe::NONE,
+        );
+
+        for _ in 0..200 {
+            assert_eq!(list.choose_relay_for(TESTNET_HOST), Some(b));
+        }
+        note_relay_outcome(
+            RelaySelector::global(),
+            a,
+            RelayOutcome::Success,
+            0,
+            RelayProbe::NONE,
+        );
+    }
+
+    #[test]
+    fn the_sent_instant_is_the_age_the_jvm_measured_before_now() {
+        let now = Instant::now();
+        assert_eq!(sent_at(now, 0), now);
+        assert_eq!(sent_at(now, -5), now, "a negative age is now");
+        assert_eq!(sent_at(now, 1_500_000), now - Duration::from_micros(1_500));
+        // An age longer than the clock can go back is now, not a panic.
+        let _ = sent_at(now, jlong::MAX);
+    }
+
+    #[test]
+    fn an_ineligible_relay_is_never_chosen_and_none_is_left_when_every_relay_is() {
+        let a = "https://relay-where-a.example/relay";
+        let b = "https://relay-where-b.example/relay";
+        let list = testnet_with_relays(&format!("{a},{b}"));
+        let only_b = [a.to_owned()];
+        for _ in 0..200 {
+            assert_eq!(
+                choose_relay_excluding(&list, TESTNET_HOST, &only_b).map(|(r, _)| r),
+                Some(b)
+            );
+        }
+        // Every relay out: no relay, the request fails locally with nothing sent.
+        let none = [a.to_owned(), b.to_owned()];
+        assert_eq!(choose_relay_excluding(&list, TESTNET_HOST, &none), None);
+        // Nothing excluded: both share the choice.
+        let both: Vec<&str> = (0..200)
+            .filter_map(|_| choose_relay_excluding(&list, TESTNET_HOST, &[]).map(|(r, _)| r))
+            .collect();
+        assert!(both.contains(&a) && both.contains(&b));
+        assert_eq!(
+            choose_relay_excluding(&list, "lightwalletd.example", &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn an_answered_status_neither_holds_a_relay_nor_ends_its_hold() {
+        let a = "https://relay-answered-a.example/relay";
+        let b = "https://relay-answered-b.example/relay";
+        let list = testnet_with_relays(&format!("{a},{b}"));
+        for status in [400, 409, 413, 415, 422, 426] {
+            assert!(zodl_ohttp_client::relay_status_answered(status), "{status}");
+            assert!(
+                !zodl_ohttp_client::relay_status_fails_over(status),
+                "{status}"
+            );
+        }
+
+        // Not a failure: the relay keeps its share.
+        note_relay_outcome(
+            RelaySelector::global(),
+            a,
+            RelayOutcome::Answered,
+            0,
+            RelayProbe::NONE,
+        );
+        let drawn: Vec<&str> = (0..200)
+            .filter_map(|_| list.choose_relay_for(TESTNET_HOST))
+            .collect();
+        assert!(drawn.contains(&a));
+
+        // Not a success: a running hold stays.
+        note_relay_outcome(
+            RelaySelector::global(),
+            a,
+            RelayOutcome::Failure,
+            0,
+            RelayProbe::NONE,
+        );
+        note_relay_outcome(
+            RelaySelector::global(),
+            a,
+            RelayOutcome::Answered,
+            0,
+            RelayProbe::NONE,
+        );
+        for _ in 0..200 {
+            assert_eq!(list.choose_relay_for(TESTNET_HOST), Some(b));
+        }
+        note_relay_outcome(
+            RelaySelector::global(),
+            a,
+            RelayOutcome::Success,
+            0,
+            RelayProbe::NONE,
+        );
+    }
+
+    #[test]
+    fn a_relay_probe_survives_the_rust_jlong_cast_round_trip_bit_for_bit() {
+        for raw in [0, 1, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, u64::MAX] {
+            let probe = RelayProbe::from_raw(raw);
+            assert_eq!(probe_from_jni(probe_to_jni(probe)).to_raw(), raw);
+        }
+        assert_eq!(probe_to_jni(RelayProbe::NONE), 0);
+        assert_eq!(probe_from_jni(0).to_raw(), RelayProbe::NONE.to_raw());
+    }
+
+    #[test]
+    fn a_choice_that_is_no_probe_hands_out_none() {
+        // No relay of this list was ever held: no choice is a probe.
+        let list = testnet_with_relays(
+            "https://relay-noprobe-a.example/relay,https://relay-noprobe-b.example/relay",
+        );
+        for _ in 0..50 {
+            let (_, probe) = choose_relay_excluding(&list, TESTNET_HOST, &[]).unwrap();
+            assert_eq!(probe.to_raw(), RelayProbe::NONE.to_raw());
+            assert!(!probe.is_probe());
+        }
+    }
+
+    /// The relay weights test vector of `zodl-ohttp-client` (its
+    /// `docs/relay-weights-test-vector.json`, copied unchanged).
+    fn relay_weights_vector() -> serde_json::Value {
+        serde_json::from_str(include_str!("fixtures/relay-weights-test-vector.json"))
+            .expect("the relay weights test vector")
+    }
+
+    /// `envelope` carrying `block` (raw JSON, as the gateway serves it) as its `relay_weights`
+    /// field. The envelope's signature does not cover the block, so it stays valid.
+    fn with_relay_weights(envelope: &[u8], block: &str) -> Vec<u8> {
+        let text = std::str::from_utf8(envelope).unwrap();
+        let open = text.strip_suffix('}').expect("a JSON object");
+        format!(r#"{open},"relay_weights":{block}}}"#).into_bytes()
+    }
+
+    /// A signed relay weights block in a real envelope is taken through the path the JNI uses:
+    /// the configuration installed by `ohttp_config::install` (as `nativeConfigure` does) and
+    /// the envelope checked by `verify_key_config_with` without a test signer (as the JNI entry
+    /// point does), at the vector's `seq`. Without a key the block is not taken, and a tampered
+    /// block is ignored while the envelope still opens.
+    #[test]
+    fn a_signed_relay_weights_block_is_taken_through_the_installed_configuration() {
+        let vector = relay_weights_vector();
+        let field = |name: &str| vector[name].as_str().unwrap().to_owned();
+        let now = vector["seq"].as_u64().unwrap();
+        let relays = vector["relay_urls_canonical"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|url| url.as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join(",");
+        let block = field("block_json");
+        let values = |weights_key: &str| {
+            Some([
+                TESTNET_HOST.to_string(),
+                relays.clone(),
+                "testnet.ohttp-keys.example".to_string(),
+                hex::encode(signer().verifying_key().as_bytes()),
+                weights_key.to_string(),
+            ])
+        };
+        let envelope = envelope(&signer(), "testnet", now - 3600, now + 3600);
+        let verify = |json: &[u8]| {
+            verify_key_config_with(
+                &android(),
+                &installed_networks(),
+                TESTNET_HOST,
+                json,
+                now,
+                None,
+            )
+        };
+        let weights_at_seq = || {
+            installed_networks()
+                .get(Network::Testnet)
+                .unwrap()
+                .relay_weights_at(now)
+        };
+
+        // No relay weights key: the envelope opens and its block is not read.
+        {
+            let _guard = crate::ohttp_config::lock_installed();
+            crate::ohttp_config::install(None, values("")).unwrap();
+            assert!(verify(&with_relay_weights(&envelope, &block)).is_ok());
+            assert_eq!(weights_at_seq(), RelayWeightsStatus::AppDefaults);
+        }
+
+        let _guard = crate::ohttp_config::lock_installed();
+        crate::ohttp_config::install(None, values(&field("public_key_hex"))).unwrap();
+
+        // A tampered block (other weights under the same signature): ignored, and the
+        // envelope still opens.
+        let tampered = block.replace(r#""weights":[70,30]"#, r#""weights":[30,70]"#);
+        assert_ne!(tampered, block);
+        assert!(verify(&with_relay_weights(&envelope, &tampered)).is_ok());
+        assert_eq!(weights_at_seq(), RelayWeightsStatus::AppDefaults);
+
+        // The signed block: taken, with the vector's block id.
+        assert!(verify(&with_relay_weights(&envelope, &block)).is_ok());
+        let RelayWeightsStatus::Block(held) = weights_at_seq() else {
+            panic!("the signed block was not taken");
+        };
+        assert_eq!(held.id(), field("block_id"));
+        assert_eq!(held.weights(), [70, 30]);
+        // The vector's block expired long before the wall clock now: the diagnostic, which reads
+        // the clock, shows the app's own shares.
+        assert_eq!(crate::ohttp_config::relay_weights_block_id(true), "");
     }
 }

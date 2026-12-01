@@ -23,9 +23,12 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use super::db::db_from_handle;
 use super::helpers::*;
-use super::route::{ZodlOhttpRoute, ZodlVotingRoute, ohttp_on_for};
+use super::route::{
+    ServerKind, TorUse, ZodlOhttpRoute, ZodlVotingRoute, ohttp_on_for, retain_carried, rides_ohttp,
+};
 use super::*;
-use crate::ohttp_config::installed_networks;
+use crate::ohttp_config::installed_third_party_hosts;
+use crate::ohttp_hosts::HostLists;
 
 use tor_rtcompat::{PreferredRuntime, ToplevelBlockOn};
 use zeroize::Zeroizing;
@@ -146,6 +149,11 @@ pub(super) struct RoundSessionHandle {
     //   rather than opening a second one.
     round_id: String,
     transport: SessionTransport,
+    // The gateway host lists the session opened under, when it rides the OHTTP route (Tor off, predefined
+    // servers, OHTTP on for the network): the PIR endpoints of a delegation are reduced to the ones they
+    // carry when `runRoundNative` receives them. `None` for every other route.
+    ohttp_lists: Option<Arc<HostLists>>,
+    network: voting::types::Network,
     // Cached so `getKeystoneSigningRequestsNative` (in `delegation.rs`) can
     // call `DelegationPipeline::keystone_request` on the *same* pipeline
     // instance a delegation-enabled `runRoundNative` pass already built,
@@ -261,6 +269,29 @@ pub(super) fn resolve_session_route(
     endpoint_url: &str,
     network: voting::types::Network,
 ) -> anyhow::Result<SessionRoute> {
+    resolve_session_route_with(
+        &installed_third_party_hosts(),
+        tor_runtime,
+        is_custom_server,
+        endpoint_url,
+        network,
+    )
+}
+
+/// [`resolve_session_route`] for the gateway host `lists` the caller already read: a caller that also keeps
+/// the servers the lists carry ([`retain_carried`]) reads them once, so that the servers kept and the route
+/// are decided by the same configuration and lists, whatever is installed meanwhile. The route keeps `lists`.
+///
+/// # Safety
+///
+/// Same contract as [`resolve_session_route`].
+pub(super) fn resolve_session_route_with(
+    lists: &Arc<HostLists>,
+    tor_runtime: jlong,
+    is_custom_server: bool,
+    endpoint_url: &str,
+    network: voting::types::Network,
+) -> anyhow::Result<SessionRoute> {
     match unsafe { resolve_tor_runtime(tor_runtime) } {
         Ok(tor_runtime) => Ok(SessionRoute::Tor(ZodlVotingRoute::new(tor_runtime))),
         Err(_) => {
@@ -269,13 +300,12 @@ pub(super) fn resolve_session_route(
                 // Custom servers always use direct routing (user decision)
                 Ok(SessionRoute::Direct(DirectRoute::new()))
             } else {
-                let networks = installed_networks();
-                if !ohttp_on_for(&networks, network) {
+                if !ohttp_on_for(lists.networks(), network) {
                     // OHTTP off for this network: predefined servers are plain servers.
                     return Ok(SessionRoute::Direct(DirectRoute::new()));
                 }
-                // Predefined servers: try OHTTP, fail closed if unsupported
-                match ZodlOhttpRoute::new(networks, endpoint_url, network) {
+                // Predefined servers: try OHTTP, fail closed if the gateway's list does not carry it
+                match ZodlOhttpRoute::new(lists, endpoint_url, network) {
                     Ok(ohttp_route) => Ok(SessionRoute::Ohttp(ohttp_route)),
                     Err(e) => Err(anyhow!(
                         "Cannot reach predefined vote server at {} with Tor disabled: {}",
@@ -489,10 +519,10 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_VotingRustBackend_ope
         let proposals = proposal_roster(env, &proposal_ids, &proposal_option_counts)?;
         let hotkey_secret =
             crate::utils::java_nullable_bytes_to_rust(env, &hotkey_secret)?.map(Zeroizing::new);
-        let chain_endpoints = java_string_array(env, &chain_endpoints, "chain_endpoints")?;
-        let configured_helper_urls =
+        let mut chain_endpoints = java_string_array(env, &chain_endpoints, "chain_endpoints")?;
+        let mut configured_helper_urls =
             java_string_array(env, &configured_helper_urls, "configured_helper_urls")?;
-        let vote_tree_node_urls =
+        let mut vote_tree_node_urls =
             java_string_array(env, &vote_tree_node_urls, "vote_tree_node_urls")?;
         let ceremony_start_seconds = optional_seconds(ceremony_start_seconds)?;
         let vote_end_time_seconds = optional_seconds(vote_end_time_seconds)?;
@@ -516,36 +546,33 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_VotingRustBackend_ope
         // - Tor OFF + custom server: use direct routing (user decision)
         // - Tor OFF + predefined server: use OHTTP routing (privacy via gateway)
         //
-        // When Tor is OFF and server is predefined, check that ALL chain endpoints,
-        // helpers, and tree nodes are OHTTP-eligible (fail closed at open). PIR hosts are not
-        // checked here: they are checked per call in `connect_pir_client` (delegation.rs).
+        // When Tor is OFF and the server is predefined, the gateway's host list of the wallet's network
+        // decides which of the session's servers it keeps: a server the list does not carry is left out (it
+        // is reached through the gateway or not at all), and the open fails only when a kind is left
+        // without any. It reaches no network: it decides by the list as it is held. PIR hosts are
+        // filtered where they arrive (`runRoundNative`, and per call in `connect_pir_client`).
         let is_custom = is_custom_server != 0;
 
-        // Check eligibility of all known endpoints when opening with Tor OFF + predefined
-        let networks = installed_networks();
-        if tor_runtime == 0 && !is_custom && ohttp_on_for(&networks, network) {
-            let all_urls = chain_endpoints
-                .iter()
-                .chain(configured_helper_urls.iter())
-                .chain(vote_tree_node_urls.iter());
-
-            for url in all_urls {
-                ZodlOhttpRoute::new(std::sync::Arc::clone(&networks), url, network).map_err(
-                    |e| {
-                        anyhow!(
-                            "Cannot reach predefined endpoint {} with Tor disabled: {}",
-                            url,
-                            e
-                        )
-                    },
-                )?;
-            }
+        // Read once: the servers kept and the route are decided by the same configuration and host lists,
+        // whatever is installed meanwhile.
+        let lists = installed_third_party_hosts();
+        let rides_ohttp = rides_ohttp(
+            lists.networks(),
+            TorUse::of_runtime(tor_runtime),
+            ServerKind::of_flag(is_custom),
+            network,
+        );
+        if rides_ohttp {
+            retain_carried(&lists, network, &mut chain_endpoints, "vote")?;
+            retain_carried(&lists, network, &mut configured_helper_urls, "helper")?;
+            retain_carried(&lists, network, &mut vote_tree_node_urls, "vote tree node")?;
         }
 
         let endpoint_sample = chain_endpoints
             .first()
             .ok_or_else(|| anyhow!("At least one chain_endpoint is required"))?;
-        let route = resolve_session_route(tor_runtime, is_custom, endpoint_sample, network)?;
+        let route =
+            resolve_session_route_with(&lists, tor_runtime, is_custom, endpoint_sample, network)?;
         let transport: SessionTransport = Arc::new(HyperTransport::with_route(route));
         let helper_client = HelperClient::new(
             Arc::clone(&transport) as Arc<dyn HelperTransport>,
@@ -579,6 +606,8 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_VotingRustBackend_ope
             vote_end_time_seconds,
             round_id,
             transport,
+            ohttp_lists: rides_ohttp.then_some(lists),
+            network,
             delegation_pipeline: Mutex::new(None),
         });
 
@@ -796,6 +825,10 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_VotingRustBackend_run
                     &delegation_inputs,
                     &session.round_id,
                     transport,
+                    session
+                        .ohttp_lists
+                        .as_deref()
+                        .map(|lists| (lists, session.network)),
                 )?;
             *session
                 .delegation_pipeline
@@ -1098,7 +1131,7 @@ mod tests {
     fn resolve_session_route_tor_off_custom_server_pir_not_in_list_uses_direct() {
         let _ohttp = configured();
         use voting::types::Network;
-        // Custom voting configs can have PIR endpoints not in OHTTP_VOTE_HOSTS.
+        // Custom voting configs can have PIR endpoints that the gateway's host list does not carry.
         // With Tor OFF + is_custom_server=true, these must route to Direct (user decision
         // to use custom server), not fail closed. This is the privacy/usability tradeoff
         // for custom servers: user accepts direct routing by choosing a custom endpoint.

@@ -709,8 +709,7 @@ internal class OrchardMigrationSdkImpl(
 
     /**
      * Records a mark in this wallet's [MigrationTransactionMarks], shared through the preferences with its
-     * synchronizer, so that the migration's transactions are resubmitted until they expire and never reported as
-     * rejected. A failure to record it is thrown: the proposal is not returned, or the transaction is not
+     * synchronizer, so that the migration's transactions are never reported as rejected. A failure to record it is thrown: the proposal is not returned, or the transaction is not
      * broadcast, so that an unmarked migration transaction can never be submitted. The caller retries as after
      * any other failure of that call.
      */

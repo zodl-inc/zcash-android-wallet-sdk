@@ -31,11 +31,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use super::db::db_from_handle;
 use super::helpers::*;
 use super::round_session::{
-    fallback_runtime, optional_seconds, resolve_session_route, resolve_tor_runtime,
-    unix_now_seconds,
+    fallback_runtime, optional_seconds, resolve_tor_runtime, unix_now_seconds,
 };
-use super::route::{ZodlOhttpRoute, ohttp_on_for};
-use crate::ohttp_config::installed_networks;
+use super::route::{ServerKind, TorUse, retain_carried, rides_ohttp};
+use crate::ohttp_config::installed_third_party_hosts;
 
 use super::*;
 
@@ -145,8 +144,24 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_VotingRustBackend_run
     let res = catch_unwind(&mut env, |env| {
         let session = share_tracking_session_from_handle(session_handle)?;
         let db = db_from_handle(session.db_handle)?;
-        let configured_helper_urls = java_string_array(env, &helper_urls, "helper_urls")?;
+        let mut configured_helper_urls = java_string_array(env, &helper_urls, "helper_urls")?;
         let vote_end_time_seconds = optional_seconds(vote_end_time_seconds)?;
+
+        let is_custom = is_custom_server != 0;
+        let network = db.network;
+
+        // When Tor is OFF and the server is predefined, the gateway's host list decides which of the
+        // helper URLs the session keeps (see `openRoundSessionNative`); read once, so the servers kept and
+        // the route are decided by the same lists.
+        let lists = installed_third_party_hosts();
+        if rides_ohttp(
+            lists.networks(),
+            TorUse::of_runtime(tor_runtime),
+            ServerKind::of_flag(is_custom),
+            network,
+        ) {
+            retain_carried(&lists, network, &mut configured_helper_urls, "helper")?;
+        }
 
         let database: &voting::storage::VotingDb = &db;
         let template = ShareTrackingHostContext {
@@ -160,34 +175,16 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_VotingRustBackend_run
             ctx
         });
 
-        let is_custom = is_custom_server != 0;
-
-        let network = db.network;
-
-        // Build route using the first helper URL. When Tor is OFF and server is not custom,
-        // every configured helper URL must be OHTTP-eligible.
         let helper_sample = configured_helper_urls
             .first()
             .ok_or_else(|| anyhow!("At least one helper_url is required"))?;
-        let route = resolve_session_route(tor_runtime, is_custom, helper_sample, network)?;
-
-        // When Tor is OFF and server is not custom, verify all endpoints are OHTTP-eligible
-        // (not just the first). The route itself carries no per-endpoint state, but eligibility
-        // is a per-URL property.
-        let networks = installed_networks();
-        if tor_runtime == 0 && !is_custom && ohttp_on_for(&networks, network) {
-            for url in &configured_helper_urls {
-                ZodlOhttpRoute::new(std::sync::Arc::clone(&networks), url, network).map_err(
-                    |e| {
-                        anyhow!(
-                            "cannot reach predefined helper at {} with Tor disabled: {}",
-                            url,
-                            e
-                        )
-                    },
-                )?;
-            }
-        }
+        let route = super::round_session::resolve_session_route_with(
+            &lists,
+            tor_runtime,
+            is_custom,
+            helper_sample,
+            network,
+        )?;
 
         // Resolve Tor runtime to decide which async runtime to use for block_on
         let resolved_tor_runtime = unsafe { resolve_tor_runtime(tor_runtime) };

@@ -464,11 +464,18 @@ pub(super) fn delegation_step_inputs_from_jni(
     obj: &JObject<'_>,
     round_id: &str,
     transport: Arc<dyn voting::Transport>,
+    ohttp: Option<(&crate::ohttp_hosts::HostLists, voting::types::Network)>,
 ) -> anyhow::Result<(
     DelegationStepInputs,
     Arc<DelegationPipeline<SqliteWalletDbOpener>>,
 )> {
     let decoded = decode_delegation_inputs(env, obj)?;
+    // A session on the OHTTP route reaches the PIR endpoints the gateway's host list carries, and no
+    // others: leave out the rest, and fail only when every one of them is left out.
+    let mut pir_endpoints = decoded.pir_endpoints.clone();
+    if let Some((lists, network)) = ohttp {
+        super::route::retain_carried(lists, network, &mut pir_endpoints, "PIR")?;
+    }
 
     let round_params = VotingRoundParams {
         vote_round_id: round_id.to_string(),
@@ -494,7 +501,7 @@ pub(super) fn delegation_step_inputs_from_jni(
         &decoded.anchor_tree_state_bytes,
         round_params,
         hotkey,
-        &decoded.pir_endpoints,
+        &pir_endpoints,
         decoded.pir_layout,
         transport,
         signer,

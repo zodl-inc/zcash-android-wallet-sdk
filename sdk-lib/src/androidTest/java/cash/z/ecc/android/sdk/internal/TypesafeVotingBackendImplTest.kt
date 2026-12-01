@@ -585,6 +585,15 @@ class TypesafeVotingBackendImplTest {
 
         override suspend fun extractNcRoot(treeStateBytes: ByteArray): ByteArray = unused()
 
+        override suspend fun deriveRoundId(
+            createdAtHeight: Long,
+            snapshotBlockhash: ByteArray,
+            proposalsHash: ByteArray,
+            voteEndTime: Long,
+            nullifierImtRoot: ByteArray,
+            ncRoot: ByteArray
+        ): ByteArray = unused()
+
         override suspend fun extractPcztSighash(pcztBytes: ByteArray): ByteArray = unused()
 
         override suspend fun extractSpendAuthSig(

@@ -21,7 +21,9 @@ internal data class ResubmissionCandidate(
  * send (negative account balance delta). Kept as its own function so the eligibility rule is
  * unit-testable without a SQLite connection (`SDK_ADAPTER_PLAN.md` T8: "the eligibility
  * predicate is pure -> JUnit-5 it"), independently of the actual query, which applies the
- * identical condition in SQL.
+ * identical condition in SQL. The SQL also leaves out every ZIP 318 migration transaction (the
+ * migration broadcaster alone delivers those, over the migration's own Tor choice); that part
+ * needs the wallet schema, so it is not mirrored here.
  */
 internal fun isEligibleForResubmission(
     minedHeight: Long?,

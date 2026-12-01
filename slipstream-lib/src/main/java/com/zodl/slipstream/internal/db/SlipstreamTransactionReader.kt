@@ -80,6 +80,12 @@ internal class SlipstreamTransactionReader(
             FirstClassByteArray(row.raw)
         }
 
+    /** The same read-back, or `null` when no raw bytes are stored for [txId]. */
+    suspend fun findRawTransaction(txId: FirstClassByteArray): FirstClassByteArray? =
+        withContext(Dispatchers.IO) {
+            SlipstreamNative.getTransactionRaw(dbFile.absolutePath, txId.byteArray)?.let { FirstClassByteArray(it.raw) }
+        }
+
     /** Same read, plus `expiry_height` - what the R29 [cash.z.ecc.android.sdk.Broadcaster] needs to build a [CreatedTransaction]. */
     suspend fun readCreatedTransaction(txId: FirstClassByteArray): CreatedTransaction =
         withContext(Dispatchers.IO) {

@@ -115,7 +115,9 @@ class DirectOhttpSenderDeadlineTest {
 
         assertEquals(429, thrown.httpStatus)
         assertEquals(42L, thrown.retryAfterSeconds)
-        assertTrue(thrown.message.orEmpty(), thrown.message.orEmpty().endsWith(": " + "e".repeat(200)))
+        // The size of what was read of the page (cut at 64 KiB), never its text.
+        assertTrue(thrown.message.orEmpty(), thrown.message.orEmpty().endsWith(": <65536 bytes>"))
+        assertTrue(thrown.message.orEmpty(), !thrown.message.orEmpty().contains("eee"))
         assertTrue("answered in $elapsedMs ms, before the exchange timeout", elapsedMs < 4_000)
         release.countDown()
         server.close()

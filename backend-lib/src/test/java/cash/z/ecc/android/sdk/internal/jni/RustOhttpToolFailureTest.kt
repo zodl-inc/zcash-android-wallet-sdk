@@ -5,6 +5,7 @@ import co.electriccoin.lightwallet.client.KeyConfigVerificationFailedException
 import co.electriccoin.lightwallet.client.OhttpException
 import co.electriccoin.lightwallet.client.OhttpInternalException
 import co.electriccoin.lightwallet.client.OhttpRequestTooLargeException
+import co.electriccoin.lightwallet.client.OhttpResponseTooLargeException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -62,5 +63,13 @@ class RustOhttpToolFailureTest {
 
         assertIs<OhttpRequestTooLargeException>(RustOhttpTool.mapFailure(tooLarge, sealing = true))
         assertFalse(RustOhttpTool.mapFailure(tooLarge) is OhttpRequestTooLargeException)
+    }
+
+    @Test
+    fun `an answer over the cap is a response size error, not the relay's failure`() {
+        val tooLarge = JniOhttpException(kind = 6, message = "an answer larger than the cap")
+
+        assertIs<OhttpResponseTooLargeException>(RustOhttpTool.mapFailure(tooLarge))
+        assertFalse(RustOhttpTool.mapFailure(tooLarge, sealing = true) is OhttpResponseTooLargeException)
     }
 }

@@ -228,6 +228,10 @@ jobs:
           ORG_GRADLE_PROJECT_IS_MINIFY_APP_ENABLED: false
         run: |
           make lint-android
+      - name: Rust compilation cache statistics
+        if: ${{ always() && env.RUSTC_WRAPPER == 'sccache' }}
+        timeout-minutes: 1
+        run: sccache --show-stats
       - name: Collect Artifacts
         if: ${{ always() }}
         timeout-minutes: 1
@@ -274,6 +278,10 @@ jobs:
         timeout-minutes: 15
         run: |
           make test-rust
+      - name: Rust compilation cache statistics
+        if: ${{ always() && env.RUSTC_WRAPPER == 'sccache' }}
+        timeout-minutes: 1
+        run: sccache --show-stats
 
   # --all-features matters: code behind a cargo feature (for example the
   # android-test-fixtures gate the Android build enables) is invisible to a
@@ -306,6 +314,10 @@ jobs:
         timeout-minutes: 15
         run: |
           make lint-rust
+      - name: Rust compilation cache statistics
+        if: ${{ always() && env.RUSTC_WRAPPER == 'sccache' }}
+        timeout-minutes: 1
+        run: sccache --show-stats
 
   # Checks that the Rust sources are rustfmt-clean. `--check` only reports; it never
   # rewrites the tree, so this job cannot mask an unformatted commit by fixing it.
@@ -397,6 +409,10 @@ jobs:
         timeout-minutes: 120
         run: |
           ./gradlew :sdk-incubator-lib:compileDebugKotlin :sdk-lib:compileDebugKotlin -PIS_SLIPSTREAM_ENABLED=false
+      - name: Rust compilation cache statistics
+        if: ${{ always() && env.RUSTC_WRAPPER == 'sccache' }}
+        timeout-minutes: 1
+        run: sccache --show-stats
 
   test_android_modules_unit:
     environment: deployment
@@ -428,6 +444,10 @@ jobs:
         timeout-minutes: 120
         run: |
           make test-unit
+      - name: Rust compilation cache statistics
+        if: ${{ always() && env.RUSTC_WRAPPER == 'sccache' }}
+        timeout-minutes: 1
+        run: sccache --show-stats
       - name: Collect Artifacts
         if: ${{ always() }}
         timeout-minutes: 1
@@ -536,7 +556,8 @@ jobs:
     environment: deployment
     if: github.event.pull_request.head.repo.full_name == github.repository
     needs: [validate_gradle_wrapper]
-    runs-on: ubuntu-latest
+    # Self-hosted runners with /dev/kvm (EC2 nested virtualization) when LINUX_RUNNER_KVM is set; GitHub-hosted otherwise.
+    runs-on: ${{ vars.LINUX_RUNNER_KVM || 'ubuntu-latest' }}
     permissions:
       contents: read
     steps:
@@ -552,6 +573,11 @@ jobs:
       # emulator can use KVM acceleration instead of falling back to software.
       - name: Enable KVM
         run: |
+          # The self-hosted KVM runners already get /dev/kvm read-write (and have no udev).
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            echo "/dev/kvm is usable"
+            exit 0
+          fi
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
@@ -706,6 +732,10 @@ jobs:
         timeout-minutes: 120
         run: |
           make build-release
+      - name: Rust compilation cache statistics
+        if: ${{ always() && env.RUSTC_WRAPPER == 'sccache' }}
+        timeout-minutes: 1
+        run: sccache --show-stats
       - name: Collect Artifacts
         timeout-minutes: 1
         env:

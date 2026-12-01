@@ -187,8 +187,9 @@ interface Synchronizer {
      * transaction is in this map.
      *
      * A transaction no server explicitly refused is never in it and is resubmitted as before.
-     * Orchard to Ironwood migration transactions are never in it: they are resubmitted until they
-     * expire.
+     * Orchard to Ironwood migration transactions are never in it. The legacy engine resubmits them
+     * until they expire; the Slipstream engine's background resubmission leaves them to the
+     * migration broadcaster, which sends each of them once.
      *
      * The default implementation never reports a rejection; SDK-backed synchronizers override it.
      */

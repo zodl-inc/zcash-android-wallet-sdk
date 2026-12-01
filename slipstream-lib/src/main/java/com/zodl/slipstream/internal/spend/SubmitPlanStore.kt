@@ -111,8 +111,8 @@ internal class SubmitPlanStore(
     val rejectedTransactionIds: StateFlow<Set<TransactionId>> = rejected.asStateFlow()
 
     /**
-     * Marks [txId] as an Orchard to Ironwood migration transaction: it is never rejected, so it is
-     * resubmitted until it expires, as it always has been.
+     * Marks [txId] as an Orchard to Ironwood migration transaction: it is never rejected. The
+     * background resubmission does not send it; the migration broadcaster does.
      */
     @Synchronized
     fun markMigration(txId: FirstClassByteArray) {

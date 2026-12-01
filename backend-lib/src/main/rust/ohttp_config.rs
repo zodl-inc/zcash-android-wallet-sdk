@@ -9,6 +9,9 @@
 //! the Slipstream engine and its restore anchor (`slipstream/`), the relay health exports
 //! (`slipstream/health.rs`) and each voting session as it opens (`voting/`).
 //!
+//! The gateway host lists ([`installed_third_party_hosts`]) are kept with the configuration and are
+//! built when it is installed, from the compiled bootstrap list (`ohttp_hosts.rs`).
+//!
 //! The configuration is set once per process: the first successful install wins, an identical
 //! one later is accepted and changes nothing, a different one is refused. Until it is installed,
 //! and for a network passed as null, OHTTP is off: no host is that network's gateway, so its
@@ -20,26 +23,58 @@ use anyhow::anyhow;
 use jni::{
     JNIEnv,
     objects::{JClass, JString},
+    sys::{JNI_FALSE, jboolean, jstring},
 };
-use zodl_ohttp_client::{Network, OhttpConfig, OhttpConfigParams, OhttpNetworks};
+use zodl_ohttp_client::{
+    Network, OhttpConfig, OhttpConfigParams, OhttpNetworks, RelayWeightsStatus,
+};
 
+use crate::ohttp_hosts::HostLists;
 use crate::utils::{catch_unwind, exception::unwrap_exc_or, java_nullable_string_to_rust};
 
-/// The installed configuration, `None` until [`install`] succeeds. Never edited in place, so a
-/// reader that keeps the `Arc` keeps one complete configuration.
-static INSTALLED: RwLock<Option<Arc<OhttpNetworks>>> = RwLock::new(None);
+/// The installed configuration together with the gateway host lists that belong to it.
+#[derive(Clone)]
+struct Installed {
+    networks: Arc<OhttpNetworks>,
+    hosts: Arc<HostLists>,
+}
 
-/// What [`installed_networks`] returns while nothing is installed: both networks off.
-static OFF: LazyLock<Arc<OhttpNetworks>> = LazyLock::new(|| Arc::new(OhttpNetworks::default()));
+impl Installed {
+    /// The pair for `networks`, whose host lists start from the compiled bootstrap list.
+    fn new(networks: OhttpNetworks) -> Self {
+        let networks = Arc::new(networks);
+        let hosts = Arc::new(HostLists::bootstrapped(Arc::clone(&networks)));
+        Self { networks, hosts }
+    }
+}
+
+/// The installed configuration and its host lists, `None` until [`install`] succeeds. Never edited
+/// in place, so a reader that keeps an `Arc` keeps one complete configuration.
+static INSTALLED: RwLock<Option<Installed>> = RwLock::new(None);
+
+/// What the readers return while nothing is installed: both networks off.
+static OFF: LazyLock<Installed> = LazyLock::new(|| Installed::new(OhttpNetworks::default()));
 
 /// The configuration installed now; both networks are off until one is installed. A caller that
 /// looks up more than one thing reads it once and keeps the `Arc`, so that its lookups agree.
 pub(crate) fn installed_networks() -> Arc<OhttpNetworks> {
+    read_installed().networks
+}
+
+/// The gateway host lists installed now, which belong to the configuration of
+/// [`installed_networks`] (`networks()` of the lists is that very `Arc`). Both networks are off
+/// until a configuration is installed. They are built when it is, so they start from the bootstrap
+/// list.
+pub(crate) fn installed_third_party_hosts() -> Arc<HostLists> {
+    read_installed().hosts
+}
+
+fn read_installed() -> Installed {
     INSTALLED
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
-        .map_or_else(|| Arc::clone(&OFF), Arc::clone)
+        .map_or_else(|| OFF.clone(), Installed::clone)
 }
 
 /// Why [`install`] refused a configuration. Neither message carries a configured value.
@@ -63,25 +98,27 @@ impl std::fmt::Display for InstallError {
     }
 }
 
-/// The configuration of one network as the app passed it: all four values, or none (`None`,
-/// OHTTP off for that network).
-pub(crate) type NetworkValues = Option<[String; 4]>;
+/// The configuration of one network as the app passed it: gateway host, relay URL, key DNS name,
+/// signing key and relay weights key, or none (`None`, OHTTP off for that network). The first four
+/// are required; the relay weights key may be empty (no key: no relay weights block is read).
+pub(crate) type NetworkValues = Option<[String; 5]>;
 
 /// Checks the values of both networks and installs them, once per process.
 ///
-/// Each network has all four values or none, every value is checked by `zodl-ohttp-client`'s
-/// rule for it, and the two networks share no value (ignoring ASCII case). Values are taken as
-/// given; the Kotlin API trims them and lower-cases the host names before they get here.
+/// Each network has all four required values (and an optional relay weights key) or none,
+/// every value is checked by `zodl-ohttp-client`'s rule for it, and the two networks share no value (ignoring ASCII case). Values are taken as
+/// given (the relay URL is kept in its canonical form, which `OhttpConfig::relay_url` returns);
+/// the Kotlin API trims them and lower-cases the host names before they get here.
 /// Installing a configuration equal to the installed one succeeds and changes nothing.
 pub(crate) fn install(mainnet: NetworkValues, testnet: NetworkValues) -> Result<(), InstallError> {
     let networks = networks_from(mainnet, testnet).map_err(InstallError::Invalid)?;
     let mut installed = INSTALLED.write().unwrap_or_else(PoisonError::into_inner);
     match installed.as_ref() {
         None => {
-            *installed = Some(Arc::new(networks));
+            *installed = Some(Installed::new(networks));
             Ok(())
         }
-        Some(current) if **current == networks => Ok(()),
+        Some(current) if *current.networks == networks => Ok(()),
         Some(_) => Err(InstallError::AlreadyInstalled),
     }
 }
@@ -94,35 +131,58 @@ fn networks_from(mainnet: NetworkValues, testnet: NetworkValues) -> Result<Ohttp
 }
 
 fn network_config(network: Network, values: NetworkValues) -> Result<Option<OhttpConfig>, String> {
-    let Some([gateway_host, relay_url, keys_dns_name, signing_pubkey]) = values else {
+    let Some(
+        [
+            gateway_host,
+            relay_url,
+            keys_dns_name,
+            signing_pubkey,
+            relay_weights_pubkey,
+        ],
+    ) = values
+    else {
         return Ok(None);
     };
-    OhttpConfig::new(OhttpConfigParams {
+    let named = |error: &dyn std::fmt::Display| format!("{}: {error}", network.as_str());
+    let config = OhttpConfig::new(OhttpConfigParams {
         gateway_host: &gateway_host,
         relay_url: &relay_url,
         keys_dns_name: &keys_dns_name,
         signing_pubkey: &signing_pubkey,
     })
-    .map(Some)
-    .map_err(|error| format!("{}: {error}", network.as_str()))
+    .map_err(|error| named(&error))?;
+    // An empty key is none: the configuration is exactly as without one.
+    config
+        .with_relay_weights_key(&relay_weights_pubkey)
+        .map(Some)
+        .map_err(|error| named(&error))
 }
 
-/// The four values of one network from the JVM, `None` when the gateway host is null (OHTTP off
-/// for the network). A null among the other three, with a gateway host set, is an empty value,
-/// which [`OhttpConfig::new`] refuses by name.
-fn jni_network_values(env: &mut JNIEnv, values: [&JString; 4]) -> anyhow::Result<NetworkValues> {
-    let [gateway_host, relay_url, keys_dns_name, signing_pubkey] = values;
+/// The five values of one network from the JVM, `None` when the gateway host is null (OHTTP off
+/// for the network). A null among the other three required ones, with a gateway host set, is an
+/// empty value, which [`OhttpConfig::new`] refuses by name; a null relay weights key is none.
+fn jni_network_values(env: &mut JNIEnv, values: [&JString; 5]) -> anyhow::Result<NetworkValues> {
+    let [
+        gateway_host,
+        relay_url,
+        keys_dns_name,
+        signing_pubkey,
+        relay_weights_pubkey,
+    ] = values;
     let Some(gateway_host) = java_nullable_string_to_rust(env, gateway_host)? else {
         return Ok(None);
     };
     let relay_url = java_nullable_string_to_rust(env, relay_url)?.unwrap_or_default();
     let keys_dns_name = java_nullable_string_to_rust(env, keys_dns_name)?.unwrap_or_default();
     let signing_pubkey = java_nullable_string_to_rust(env, signing_pubkey)?.unwrap_or_default();
+    let relay_weights_pubkey =
+        java_nullable_string_to_rust(env, relay_weights_pubkey)?.unwrap_or_default();
     Ok(Some([
         gateway_host,
         relay_url,
         keys_dns_name,
         signing_pubkey,
+        relay_weights_pubkey,
     ]))
 }
 
@@ -140,10 +200,12 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustOhttpTool_nativeC
     mainnet_relay_url: JString<'local>,
     mainnet_keys_dns_name: JString<'local>,
     mainnet_signing_pubkey: JString<'local>,
+    mainnet_relay_weights_pubkey: JString<'local>,
     testnet_gateway_host: JString<'local>,
     testnet_relay_url: JString<'local>,
     testnet_keys_dns_name: JString<'local>,
     testnet_signing_pubkey: JString<'local>,
+    testnet_relay_weights_pubkey: JString<'local>,
 ) {
     let res = catch_unwind(&mut env, |env| {
         let mainnet = jni_network_values(
@@ -153,6 +215,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustOhttpTool_nativeC
                 &mainnet_relay_url,
                 &mainnet_keys_dns_name,
                 &mainnet_signing_pubkey,
+                &mainnet_relay_weights_pubkey,
             ],
         )?;
         let testnet = jni_network_values(
@@ -162,6 +225,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustOhttpTool_nativeC
                 &testnet_relay_url,
                 &testnet_keys_dns_name,
                 &testnet_signing_pubkey,
+                &testnet_relay_weights_pubkey,
             ],
         )?;
         install(mainnet, testnet).map_err(|error| {
@@ -178,6 +242,41 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustOhttpTool_nativeC
     unwrap_exc_or(&mut env, res, ())
 }
 
+/// The id of the relay weights block in force for testnet (`is_testnet`) or mainnet, for a
+/// diagnostics screen; empty when the relays have the app's own (equal) shares: no key, no valid
+/// block held, or OHTTP off for the network.
+pub(crate) fn relay_weights_block_id(is_testnet: bool) -> String {
+    let network = if is_testnet {
+        Network::Testnet
+    } else {
+        Network::Mainnet
+    };
+    match installed_networks()
+        .get(network)
+        .map(OhttpConfig::relay_weights)
+    {
+        Some(RelayWeightsStatus::Block(block)) => block.id(),
+        _ => String::new(),
+    }
+}
+
+/// [`relay_weights_block_id`] for the JVM: never null.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustOhttpTool_nativeRelayWeightsBlockId<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    is_testnet: jboolean,
+) -> jstring {
+    let res = catch_unwind(&mut env, |env| {
+        Ok(env
+            .new_string(relay_weights_block_id(is_testnet != JNI_FALSE))?
+            .into_raw())
+    });
+    unwrap_exc_or(&mut env, res, std::ptr::null_mut())
+}
+
 /// Serializes the tests that install a configuration or read the installed one: it is
 /// process-wide, and the test harness runs tests on parallel threads of one process. Every test
 /// that touches it holds [`InstalledGuard`] for its whole body.
@@ -189,7 +288,7 @@ static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 pub(crate) struct InstalledGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
-    previous: Option<Arc<OhttpNetworks>>,
+    previous: Option<Installed>,
 }
 
 #[cfg(test)]
@@ -203,7 +302,7 @@ impl Drop for InstalledGuard {
 impl InstalledGuard {
     /// Replaces the installed configuration for this test, bypassing set-once.
     pub(crate) fn set(&self, networks: Option<OhttpNetworks>) {
-        *INSTALLED.write().unwrap_or_else(PoisonError::into_inner) = networks.map(Arc::new);
+        *INSTALLED.write().unwrap_or_else(PoisonError::into_inner) = networks.map(Installed::new);
     }
 }
 
@@ -250,13 +349,29 @@ pub(crate) mod example {
         OhttpNetworks::new(Some(config(MAINNET)), Some(config(TESTNET))).expect("example networks")
     }
 
-    /// The four values of `params`, as [`super::install`] takes them.
+    /// Example relay weights keys: the public keys of RFC 8032 §7.1 TEST 3 (mainnet) and
+    /// TEST 1024 (testnet), distinct from the signing keys above.
+    pub(crate) const MAINNET_WEIGHTS_KEY: &str =
+        "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025";
+    pub(crate) const TESTNET_WEIGHTS_KEY: &str =
+        "278117fc144c72340f67d0f2316e8386ceffbf2b2428c9c51fef7c597f1d426e";
+
+    /// The values of `params` without a relay weights key, as [`super::install`] takes them.
     pub(crate) fn values(params: OhttpConfigParams<'_>) -> super::NetworkValues {
+        values_with_weights_key(params, "")
+    }
+
+    /// The values of `params` with the relay weights key `key`.
+    pub(crate) fn values_with_weights_key(
+        params: OhttpConfigParams<'_>,
+        key: &str,
+    ) -> super::NetworkValues {
         Some([
             params.gateway_host.to_string(),
             params.relay_url.to_string(),
             params.keys_dns_name.to_string(),
             params.signing_pubkey.to_string(),
+            key.to_string(),
         ])
     }
 }
@@ -264,7 +379,9 @@ pub(crate) mod example {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use example::{MAINNET, TESTNET, values};
+    use example::{
+        MAINNET, MAINNET_WEIGHTS_KEY, TESTNET, TESTNET_WEIGHTS_KEY, values, values_with_weights_key,
+    };
 
     #[test]
     fn nothing_installed_means_ohttp_off() {
@@ -323,6 +440,7 @@ mod tests {
             MAINNET.relay_url.to_string(),
             MAINNET.keys_dns_name.to_string(),
             MAINNET.signing_pubkey.to_string(),
+            String::new(),
         ]);
         let Err(InstallError::Invalid(message)) = install(upper, None) else {
             panic!("an upper-case gateway host must be refused");
@@ -334,6 +452,7 @@ mod tests {
             MAINNET.relay_url.to_string(),
             MAINNET.keys_dns_name.to_string(),
             format!("{}\n", MAINNET.signing_pubkey),
+            String::new(),
         ]);
         assert!(matches!(
             install(padded, None),
@@ -344,6 +463,7 @@ mod tests {
             String::new(),
             MAINNET.keys_dns_name.to_string(),
             MAINNET.signing_pubkey.to_string(),
+            String::new(),
         ]);
         assert!(matches!(
             install(missing, None),
@@ -361,11 +481,96 @@ mod tests {
             TESTNET.relay_url.to_string(),
             TESTNET.keys_dns_name.to_string(),
             MAINNET.signing_pubkey.to_string(),
+            String::new(),
         ]);
         assert!(matches!(
             install(values(MAINNET), shared),
             Err(InstallError::Invalid(_))
         ));
+        assert!(installed_networks().get(Network::Mainnet).is_none());
+    }
+
+    #[test]
+    fn no_relay_weights_key_is_off() {
+        let _guard = lock_installed();
+        install(values(MAINNET), values(TESTNET)).unwrap();
+        let networks = installed_networks();
+        let mainnet = networks.get(Network::Mainnet).unwrap();
+        assert!(mainnet.relay_weights_key().is_none());
+        assert!(matches!(
+            mainnet.relay_weights(),
+            RelayWeightsStatus::AppDefaults
+        ));
+        assert_eq!(*mainnet, example::config(MAINNET));
+        assert_eq!(relay_weights_block_id(false), "");
+        assert_eq!(relay_weights_block_id(true), "");
+    }
+
+    #[test]
+    fn a_valid_relay_weights_key_is_set() {
+        let _guard = lock_installed();
+        install(
+            values_with_weights_key(MAINNET, MAINNET_WEIGHTS_KEY),
+            values_with_weights_key(TESTNET, TESTNET_WEIGHTS_KEY),
+        )
+        .unwrap();
+        let networks = installed_networks();
+        for network in [Network::Mainnet, Network::Testnet] {
+            let config = networks.get(network).unwrap();
+            assert!(config.relay_weights_key().is_some());
+            // No block held yet: the app's shares.
+            assert!(matches!(
+                config.relay_weights(),
+                RelayWeightsStatus::AppDefaults
+            ));
+        }
+        assert_eq!(relay_weights_block_id(false), "");
+        // The relays are those of the configuration without a key.
+        assert_eq!(
+            networks.relay_for(MAINNET.gateway_host),
+            Some(MAINNET.relay_url)
+        );
+    }
+
+    #[test]
+    fn an_invalid_relay_weights_key_is_refused_by_name_without_the_value() {
+        let _guard = lock_installed();
+        let bad = "zz".repeat(32);
+        let Err(InstallError::Invalid(message)) =
+            install(None, values_with_weights_key(TESTNET, &bad))
+        else {
+            panic!("a malformed relay weights key must be refused");
+        };
+        assert!(message.starts_with("testnet: "), "{message}");
+        assert!(message.contains("relay_weights_pubkey"), "{message}");
+        assert!(!message.contains(&bad), "{message}");
+        assert!(installed_networks().get(Network::Testnet).is_none());
+    }
+
+    #[test]
+    fn a_relay_weights_key_equal_to_a_signing_key_is_refused() {
+        let _guard = lock_installed();
+        // The network's own signing key.
+        let Err(InstallError::Invalid(message)) = install(
+            values_with_weights_key(MAINNET, MAINNET.signing_pubkey),
+            None,
+        ) else {
+            panic!("the signing key must not be the relay weights key");
+        };
+        assert!(message.starts_with("mainnet: "), "{message}");
+        assert!(message.contains("relay_weights_pubkey"), "{message}");
+        assert!(!message.contains(MAINNET.signing_pubkey), "{message}");
+        // The other network's signing key: refused for the network whose relay weights key it
+        // is, naming that key's field.
+        let Err(InstallError::Invalid(message)) = install(
+            values_with_weights_key(MAINNET, TESTNET.signing_pubkey),
+            values(TESTNET),
+        ) else {
+            panic!("the other network's signing key must not be the relay weights key");
+        };
+        assert!(message.contains("mainnet"), "{message}");
+        assert!(message.contains("relay_weights_pubkey"), "{message}");
+        assert!(!message.contains(TESTNET.signing_pubkey), "{message}");
         assert!(installed_networks().get(Network::Mainnet).is_none());
     }
 }

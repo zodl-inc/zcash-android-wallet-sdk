@@ -14,11 +14,16 @@ import cash.z.ecc.android.sdk.internal.model.migration.JniTransferProposal
 import cash.z.ecc.android.sdk.internal.model.migration.JniUnsignedPreparationPczt
 import cash.z.ecc.android.sdk.internal.model.migration.JniUnsignedTransferPczt
 import cash.z.ecc.android.sdk.model.AccountUuid
+import cash.z.ecc.android.sdk.model.SpendAuthority
+import cash.z.ecc.android.sdk.model.SpendAuthorityProvider
 import cash.z.ecc.android.sdk.model.ZcashNetwork
 
 @Suppress("TooManyFunctions")
 internal class TypesafeMigrationBackendImpl(
-    private val rustBackendFactory: suspend () -> MigrationRustBackend = { MigrationRustBackend.new() }
+    spendAuthorityProvider: SpendAuthorityProvider = SpendAuthorityProvider { SpendAuthority.NONE },
+    private val rustBackendFactory: suspend () -> MigrationRustBackend = {
+        MigrationRustBackend.new { spendAuthorityProvider.snapshot().toBackendEncoding() }
+    }
 ) : TypesafeMigrationBackend {
     private val rustBackendLazy =
         SuspendingLazy<Unit, MigrationRustBackend> {

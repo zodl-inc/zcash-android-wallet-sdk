@@ -10,7 +10,11 @@ import cash.z.ecc.android.sdk.ext.Darkside
 import cash.z.ecc.android.sdk.fixture.AccountCreateSetupFixture
 import cash.z.ecc.android.sdk.fixture.AccountFixture
 import cash.z.ecc.android.sdk.internal.Twig
+import cash.z.ecc.android.sdk.model.AccountSpendAuthority
 import cash.z.ecc.android.sdk.model.BlockHeight
+import cash.z.ecc.android.sdk.model.SpendAuthority
+import cash.z.ecc.android.sdk.model.SpendAuthorityProvider
+import cash.z.ecc.android.sdk.model.TransactionPool
 import cash.z.ecc.android.sdk.model.Zatoshi
 import cash.z.ecc.android.sdk.model.ZcashNetwork
 import cash.z.ecc.android.sdk.tool.DerivationTool
@@ -78,7 +82,11 @@ class TestWallet(
             walletInitMode = WalletInitMode.ExistingWallet,
             zcashNetwork = network,
             isTorEnabled = false,
-            isExchangeRateEnabled = false
+            isExchangeRateEnabled = false,
+            spendAuthorityProvider =
+                SpendAuthorityProvider {
+                    SpendAuthority(mapOf(account.accountUuid to AccountSpendAuthority(TransactionPool.entries.toSet())))
+                }
         ) as SdkSynchronizer
 
     val available

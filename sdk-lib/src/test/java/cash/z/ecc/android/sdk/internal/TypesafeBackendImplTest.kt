@@ -33,7 +33,7 @@ class TypesafeBackendImplTest {
 
             var capturedUskBytes: ByteArray? = null
             val backend = mock(Backend::class.java)
-            `when`(backend.createProposedTransactions(eq(proposal.toUnsafe()), any(), eq(false), isNull()))
+            `when`(backend.createProposedTransactions(eq(proposal.toUnsafe()), any(), eq(false), isNull(), any()))
                 .thenAnswer { invocation ->
                     val passedBytes = invocation.getArgument<ByteArray>(1)
                     capturedUskBytes = passedBytes
@@ -56,7 +56,7 @@ class TypesafeBackendImplTest {
             val captured = mutableListOf<LongArray?>()
             val backend = mock(Backend::class.java)
             // `any()` matches `null` too, so this one stub answers both calls.
-            `when`(backend.createProposedTransactions(eq(proposal.toUnsafe()), any(), eq(false), any()))
+            `when`(backend.createProposedTransactions(eq(proposal.toUnsafe()), any(), eq(false), any(), any()))
                 .thenAnswer { invocation ->
                     captured += invocation.getArgument<LongArray?>(3)
                     listOf(byteArrayOf(9))

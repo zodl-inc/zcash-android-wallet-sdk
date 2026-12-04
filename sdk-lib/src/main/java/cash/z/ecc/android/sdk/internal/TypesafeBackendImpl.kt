@@ -1,8 +1,12 @@
+@file:Suppress("DEPRECATION")
+
 package cash.z.ecc.android.sdk.internal
 
+import androidx.annotation.RestrictTo
 import cash.z.ecc.android.sdk.exception.InitializeException
 import cash.z.ecc.android.sdk.exception.RustLayerException
 import cash.z.ecc.android.sdk.internal.ext.clearContents
+import cash.z.ecc.android.sdk.internal.model.JniAccountSpendAuthority
 import cash.z.ecc.android.sdk.internal.model.JniBlockMeta
 import cash.z.ecc.android.sdk.internal.model.JniSubtreeRoot
 import cash.z.ecc.android.sdk.internal.model.RewindResult
@@ -28,6 +32,9 @@ import cash.z.ecc.android.sdk.model.Pczt
 import cash.z.ecc.android.sdk.model.Proposal
 import cash.z.ecc.android.sdk.model.RecipientAddress
 import cash.z.ecc.android.sdk.model.SingleUseTransparentAddress
+import cash.z.ecc.android.sdk.model.SpendAuthority
+import cash.z.ecc.android.sdk.model.SpendAuthorityProvider
+import cash.z.ecc.android.sdk.model.TransactionPool
 import cash.z.ecc.android.sdk.model.TransactionSizeBound
 import cash.z.ecc.android.sdk.model.UnifiedAddressRequest
 import cash.z.ecc.android.sdk.model.UnifiedFullViewingKey
@@ -39,7 +46,8 @@ import kotlinx.coroutines.withContext
 
 @Suppress("TooManyFunctions")
 internal class TypesafeBackendImpl(
-    override val backend: Backend
+    override val backend: Backend,
+    override val authorityProvider: SpendAuthorityProvider = SpendAuthorityProvider { SpendAuthority.NONE }
 ) : TypesafeBackend {
     override val network: ZcashNetwork
         get() = ZcashNetwork.from(backend.networkId)
@@ -123,7 +131,8 @@ internal class TypesafeBackendImpl(
             backend.proposeTransferFromUri(
                 account.accountUuid.value,
                 uri,
-                sizeBound.toBackendEncoding()
+                sizeBound.toBackendEncoding(),
+                authorityProvider.snapshot().toBackendEncoding()
             )
         )
 
@@ -141,13 +150,17 @@ internal class TypesafeBackendImpl(
                 to,
                 value,
                 memo,
-                sizeBound.toBackendEncoding()
+                sizeBound.toBackendEncoding(),
+                authorityProvider.snapshot().toBackendEncoding()
             )
         )
 
     override suspend fun proposeOrchardToIronwoodMigration(account: Account): Proposal =
         Proposal.fromUnsafe(
-            backend.proposeOrchardToIronwoodMigration(account.accountUuid.value)
+            backend.proposeOrchardToIronwoodMigration(
+                account.accountUuid.value,
+                authorityProvider.snapshot().toBackendEncoding()
+            )
         )
 
     override suspend fun proposeShielding(
@@ -161,7 +174,8 @@ internal class TypesafeBackendImpl(
                 account.accountUuid.value,
                 shieldingThreshold,
                 memo,
-                transparentReceiver
+                transparentReceiver,
+                authorityProvider.snapshot().toBackendEncoding()
             )?.let {
                 Proposal.fromUnsafe(
                     it
@@ -179,7 +193,8 @@ internal class TypesafeBackendImpl(
                 account.accountUuid.value,
                 to.encoding,
                 memo?.asMemoBytes()?.bytes?.byteArray,
-                sizeBound.toBackendEncoding()
+                sizeBound.toBackendEncoding(),
+                authorityProvider.snapshot().toBackendEncoding()
             )
         )
 
@@ -196,7 +211,8 @@ internal class TypesafeBackendImpl(
                     proposal.toUnsafe(),
                     uskBytes,
                     discardOvk = ovkPolicy == OvkPolicy.Discard,
-                    sizeBound = sizeBound.toBackendEncoding()
+                    sizeBound = sizeBound.toBackendEncoding(),
+                    authority = authorityProvider.snapshot().toBackendEncoding()
                 ).map { FirstClassByteArray(it) }
         } finally {
             uskBytes.clearContents()
@@ -215,7 +231,8 @@ internal class TypesafeBackendImpl(
             backend.createPcztFromProposal(
                 account.accountUuid.value,
                 proposal.toUnsafe(),
-                sizeBound.toBackendEncoding()
+                sizeBound.toBackendEncoding(),
+                authorityProvider.snapshot().toBackendEncoding()
             )
         )
 
@@ -287,7 +304,7 @@ internal class TypesafeBackendImpl(
     override suspend fun getDownloadedUtxoBalance(address: String): Zatoshi {
         val total =
             withContext(SdkDispatchers.DATABASE_IO) {
-                backend.getTotalTransparentBalance(address)
+                backend.getTotalTransparentBalance(address, authorityProvider.snapshot().toBackendEncoding())
             }
         return Zatoshi(total)
     }
@@ -411,7 +428,7 @@ internal class TypesafeBackendImpl(
     override suspend fun fixWitnesses() = backend.fixWitnesses()
 
     override suspend fun getWalletSummary(): WalletSummary? =
-        backend.getWalletSummary()?.let { jniWalletSummary ->
+        backend.getWalletSummary(authorityProvider.snapshot().toBackendEncoding())?.let { jniWalletSummary ->
             WalletSummary.new(jniWalletSummary)
         }
 
@@ -470,3 +487,22 @@ internal class TypesafeBackendImpl(
         name: String
     ) = backend.setAccountName(accountUuid.value, name)
 }
+
+/** Converts a non-secret capability snapshot at the Kotlin/JNI boundary. */
+@RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+fun SpendAuthority.toBackendEncoding(): Array<JniAccountSpendAuthority> =
+    accounts
+        .map { (account, authority) ->
+            JniAccountSpendAuthority(
+                account.value,
+                authority.pools
+                    .map { pool ->
+                        when (pool) {
+                            TransactionPool.TRANSPARENT -> ZcashProtocol.TRANSPARENT.poolCode
+                            TransactionPool.SAPLING -> ZcashProtocol.SAPLING.poolCode
+                            TransactionPool.ORCHARD -> ZcashProtocol.ORCHARD.poolCode
+                            TransactionPool.IRONWOOD -> ZcashProtocol.IRONWOOD.poolCode
+                        }
+                    }.toIntArray()
+            )
+        }.toTypedArray()

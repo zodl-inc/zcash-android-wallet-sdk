@@ -933,6 +933,7 @@ pub extern "C" fn Java_com_zodl_slipstream_SlipstreamNative_walletSummary<'local
     trusted_confirmations: jint,
     untrusted_confirmations: jint,
     allow_zero_conf_shielding: jboolean,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jobject {
     let res = catch_unwind(&mut env, |env| {
         let h = unsafe { handle_from_jlong(handle) }?;
@@ -940,7 +941,15 @@ pub extern "C" fn Java_com_zodl_slipstream_SlipstreamNative_walletSummary<'local
             .map_err(|_| anyhow!("trustedConfirmations out of range"))?;
         let untrusted = u32::try_from(untrusted_confirmations)
             .map_err(|_| anyhow!("untrustedConfirmations out of range"))?;
-        summary::wallet_summary_object(env, h, trusted, untrusted, allow_zero_conf_shielding != 0)
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
+        summary::wallet_summary_object(
+            env,
+            h,
+            trusted,
+            untrusted,
+            allow_zero_conf_shielding != 0,
+            &authority,
+        )
     });
     unwrap_exc_or(&mut env, res, std::ptr::null_mut())
 }

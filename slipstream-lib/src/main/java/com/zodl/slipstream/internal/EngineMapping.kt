@@ -6,6 +6,7 @@ import cash.z.ecc.android.sdk.Synchronizer.Status
 import cash.z.ecc.android.sdk.model.AccountBalance
 import cash.z.ecc.android.sdk.model.AccountUuid
 import cash.z.ecc.android.sdk.model.PercentDecimal
+import cash.z.ecc.android.sdk.model.ScriptAddress
 import cash.z.ecc.android.sdk.model.WalletBalance
 import cash.z.ecc.android.sdk.model.Zatoshi
 import com.zodl.slipstream.model.SlipstreamPoolBalance
@@ -98,7 +99,8 @@ private fun SlipstreamPoolBalance.toWalletBalance() =
         Zatoshi(spendableValue),
         Zatoshi(changePendingConfirmation),
         Zatoshi(valuePendingSpendability),
-        Zatoshi(lockedValue)
+        Zatoshi(lockedValue),
+        Zatoshi(watchOnlyValue)
     )
 
 /**
@@ -112,7 +114,13 @@ private fun SlipstreamPoolBalance.maskIfStale(mask: Boolean): SlipstreamPoolBala
     if (!mask) {
         this
     } else {
-        SlipstreamPoolBalance(0, changePendingConfirmation, valuePendingSpendability + spendableValue, lockedValue)
+        SlipstreamPoolBalance(
+            0,
+            changePendingConfirmation,
+            valuePendingSpendability + spendableValue,
+            lockedValue,
+            watchOnlyValue
+        )
     }
 
 /**
@@ -155,7 +163,10 @@ internal fun SlipstreamWalletSummary.toAccountBalances(
                 sapling = ab.sapling.maskIfStale(mask).toWalletBalance(),
                 orchard = ab.orchard.maskIfStale(mask).toWalletBalance(),
                 ironwood = ab.ironwood.maskIfStale(mask).toWalletBalance(),
-                unshielded = Zatoshi(ab.unshielded)
+                unshielded = Zatoshi(ab.unshielded),
+                unshieldedPoolBalance = WalletBalance.new(ab.unshieldedPoolBalance),
+                scriptBalances =
+                    ab.scriptBalances.associate { ScriptAddress(it.address) to WalletBalance.new(it.balance) }
             )
     }
 }

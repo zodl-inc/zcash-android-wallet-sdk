@@ -5,14 +5,20 @@ import cash.z.ecc.android.sdk.exception.proposalTooLargeReason
 import cash.z.ecc.android.sdk.internal.Backend
 import cash.z.ecc.android.sdk.internal.jni.ProposalInsufficientFundsException
 import cash.z.ecc.android.sdk.internal.jni.ProposalRejectedException
+import cash.z.ecc.android.sdk.internal.model.JniAccountSpendAuthority
 import cash.z.ecc.android.sdk.internal.model.ProposalUnsafe
 import cash.z.ecc.android.sdk.model.Account
+import cash.z.ecc.android.sdk.model.AccountSpendAuthority
 import cash.z.ecc.android.sdk.model.AccountUuid
 import cash.z.ecc.android.sdk.model.FirstClassByteArray
 import cash.z.ecc.android.sdk.model.MemoContent
+import cash.z.ecc.android.sdk.model.MutableSpendAuthorityProvider
 import cash.z.ecc.android.sdk.model.Proposal
 import cash.z.ecc.android.sdk.model.RecipientAddress
 import cash.z.ecc.android.sdk.model.SdkFlags
+import cash.z.ecc.android.sdk.model.SpendAuthority
+import cash.z.ecc.android.sdk.model.SpendAuthorityProvider
+import cash.z.ecc.android.sdk.model.TransactionPool
 import cash.z.ecc.android.sdk.model.TransactionSizeBound
 import cash.z.ecc.android.sdk.model.UnifiedSpendingKey
 import cash.z.ecc.android.sdk.model.Zatoshi
@@ -36,6 +42,7 @@ import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 
 /**
  * [SlipstreamSpendService.proposeSendMax]: the account's whole spendable balance through the backend's own send-max
@@ -48,6 +55,59 @@ import kotlin.test.assertSame
  * `runBlocking`.
  */
 class SlipstreamSpendServiceSendMaxTest {
+    @Test
+    fun saved_proposal_creation_paths_use_fresh_current_provider_snapshots() =
+        runBlocking {
+            val calls = mutableListOf<Array<JniAccountSpendAuthority>>()
+            val raw =
+                object : Backend by mock(Backend::class.java) {
+                    override suspend fun proposalRequiresSaplingProofs(proposal: ProposalUnsafe): Boolean = false
+
+                    override suspend fun createProposedTransactions(
+                        proposal: ProposalUnsafe,
+                        unifiedSpendingKey: ByteArray,
+                        discardOvk: Boolean,
+                        sizeBound: LongArray?,
+                        authority: Array<JniAccountSpendAuthority>
+                    ): List<ByteArray> {
+                        calls += authority
+                        return emptyList()
+                    }
+
+                    override suspend fun createPcztFromProposal(
+                        accountUuid: ByteArray,
+                        proposal: ProposalUnsafe,
+                        sizeBound: LongArray?,
+                        authority: Array<JniAccountSpendAuthority>
+                    ): ByteArray {
+                        calls += authority
+                        return byteArrayOf()
+                    }
+                }
+            val send = Send(requiresSapling = false)
+            `when`(send.proposalUnsafe.transactionCount()).thenReturn(1)
+            val provider =
+                MutableSpendAuthorityProvider(
+                    SpendAuthority(
+                        mapOf(
+                            account.accountUuid to
+                                AccountSpendAuthority(
+                                    setOf(TransactionPool.ORCHARD)
+                                )
+                        )
+                    )
+                )
+            val service = service(raw, authorityProvider = provider)
+            service.createProposedTransactions(send.proposal, send.usk).toList()
+            service.createPcztFromProposal(account.accountUuid, send.proposal)
+            provider.update(SpendAuthority.NONE)
+            service.createProposedTransactions(send.proposal, send.usk).toList()
+            service.createPcztFromProposal(account.accountUuid, send.proposal)
+            assertEquals(4, calls.size)
+            calls.take(2).forEach { assertEquals(listOf(3), it.single().pools.toList()) }
+            calls.drop(2).forEach { assertTrue(it.isEmpty()) }
+        }
+
     private val account = Account.new(AccountUuid.new(ByteArray(ACCOUNT_UUID_SIZE)))
 
     private val recipient =
@@ -77,7 +137,7 @@ class SlipstreamSpendServiceSendMaxTest {
             val proposalUnsafe = mock(ProposalUnsafe::class.java)
             val bound = TransactionSizeBound(maxShieldedActions = 75)
             var passed: LongArray? = null
-            `when`(backend.proposeSendMaxTransfer(anyArg(), anyArg(), anyArg(), anyArg()))
+            `when`(backend.proposeSendMaxTransfer(anyArg(), anyArg(), anyArg(), anyArg(), anyArg()))
                 .thenAnswer { invocation ->
                     passed = invocation.getArgument(3)
                     proposalUnsafe
@@ -286,6 +346,7 @@ class SlipstreamSpendServiceSendMaxTest {
     private fun service(
         backend: Backend,
         engine: SlipstreamEngine = mock(SlipstreamEngine::class.java),
+        authorityProvider: SpendAuthorityProvider = SpendAuthorityProvider { SpendAuthority.NONE },
         ensureSaplingParams: suspend () -> Unit = {}
     ): SlipstreamSpendService =
         SlipstreamSpendService(
@@ -296,7 +357,8 @@ class SlipstreamSpendServiceSendMaxTest {
             network = ZcashNetwork.Mainnet,
             walletTip = { null },
             ensureSaplingParams = ensureSaplingParams,
-            readRawTransaction = { FirstClassByteArray(byteArrayOf()) }
+            readRawTransaction = { FirstClassByteArray(byteArrayOf()) },
+            authorityProvider = authorityProvider
         )
 
     private companion object {

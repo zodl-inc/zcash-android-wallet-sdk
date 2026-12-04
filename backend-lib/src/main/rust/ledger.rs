@@ -43,8 +43,8 @@ use pczt_ledger::{
     transport::DEFAULT_TIMEOUT,
 };
 use tracing::debug;
-use transparent::keys::NonHardenedChildIndex;
 use zcash_address::unified::Encoding;
+use zcash_keys::keys::transparent::NonHardenedChildIndex;
 use zeroize::Zeroizing;
 
 use crate::utils::{self, catch_unwind, java_string_to_rust};

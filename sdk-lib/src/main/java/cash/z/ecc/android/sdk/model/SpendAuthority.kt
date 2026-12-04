@@ -1,7 +1,10 @@
 package cash.z.ecc.android.sdk.model
 
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.map
 import java.util.Collections
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * The derived pools for which the application can sign, locally or through an external signer.
@@ -53,24 +56,40 @@ class SpendAuthority(
  * Supplies one immutable signing-capability snapshot per wallet operation.
  *
  * Implementations must be thread-safe and must not prompt for or retrieve secrets. Share the same
- * provider between the synchronizer and migration SDK for a wallet. An operation already in flight
- * retains the snapshot it captured; an update affects subsequent operations.
+ * provider between the synchronizer, coordinator, migration SDK and voting SDK for a wallet.
+ * An operation already in flight retains its captured snapshot; an update affects subsequent operations.
+ * Creating transactions or an unsigned PCZT from a saved proposal also requires the current declaration
+ * for its actual input pools. Supplying a spending key does not override this SDK policy.
+ * Balance publications discard obsolete snapshots; mutable updates refresh even stopped wallets.
  */
 fun interface SpendAuthorityProvider {
     /** Returns the current declared capabilities without performing I/O or accessing secrets. */
     fun snapshot(): SpendAuthority
+
+    /**
+     * Signals declaration changes, independently of scanning. Static providers need not override this.
+     * Mutable implementations must serialize updates and snapshots on this provider's monitor.
+     */
+    val updates: Flow<Unit> get() = emptyFlow()
 }
 
 /** A thread-safe authority provider that the application updates when its signing capabilities change. */
 class MutableSpendAuthorityProvider(
     initial: SpendAuthority = SpendAuthority.NONE
 ) : SpendAuthorityProvider {
-    private val current = AtomicReference(initial)
+    private var current = initial
+    private val revision = MutableStateFlow(0L)
+    internal val generation: Long get() = revision.value
 
-    override fun snapshot(): SpendAuthority = current.get()
+    override fun snapshot(): SpendAuthority = synchronized(this) { current }
+
+    override val updates: Flow<Unit> = revision.map { Unit }
 
     /** Atomically replaces the declaration used by subsequent operations. */
     fun update(authority: SpendAuthority) {
-        current.set(authority)
+        synchronized(this) {
+            current = authority
+            revision.value += 1
+        }
     }
 }

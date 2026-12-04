@@ -1,19 +1,37 @@
 package com.zodl.slipstream.internal
 
 import cash.z.ecc.android.sdk.Synchronizer.Status
+import cash.z.ecc.android.sdk.internal.model.JniAccountSpendAuthority
+import cash.z.ecc.android.sdk.internal.model.ScanProgress
+import cash.z.ecc.android.sdk.internal.model.WalletSummary
+import cash.z.ecc.android.sdk.model.AccountSpendAuthority
+import cash.z.ecc.android.sdk.model.AccountUuid
+import cash.z.ecc.android.sdk.model.BlockHeight
+import cash.z.ecc.android.sdk.model.MutableSpendAuthorityProvider
+import cash.z.ecc.android.sdk.model.SpendAuthority
+import cash.z.ecc.android.sdk.model.SpendAuthorityProvider
+import cash.z.ecc.android.sdk.model.TransactionPool
+import cash.z.ecc.android.sdk.model.Zatoshi
 import co.electriccoin.lightwallet.client.model.LightWalletEndpoint
+import com.zodl.slipstream.model.SlipstreamAccountBalance
 import com.zodl.slipstream.model.SlipstreamEvent
+import com.zodl.slipstream.model.SlipstreamPoolBalance
 import com.zodl.slipstream.model.SlipstreamSnapshot
 import com.zodl.slipstream.model.SlipstreamWalletSummary
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -34,6 +52,11 @@ class SlipstreamEngineStatusTest {
         var startThrows = false
 
         val starts = AtomicInteger()
+
+        @Volatile
+        var lastAuthority: Array<JniAccountSpendAuthority> = emptyArray()
+        var fundedAccount: AccountUuid? = null
+        val summaryReads = AtomicInteger()
 
         override suspend fun ensureLoaded() = Unit
 
@@ -69,15 +92,151 @@ class SlipstreamEngineStatusTest {
             handle: Long,
             trustedConfirmations: Int,
             untrustedConfirmations: Int,
-            allowZeroConfShielding: Boolean
-        ): SlipstreamWalletSummary? = null
+            allowZeroConfShielding: Boolean,
+            authority: Array<JniAccountSpendAuthority>
+        ): SlipstreamWalletSummary? {
+            lastAuthority = authority
+            summaryReads.incrementAndGet()
+            val account = fundedAccount ?: return null
+            val available = if (authority.any { it.accountUuid.contentEquals(account.value) && 3 in it.pools }) 100L else 0L
+            val empty = SlipstreamPoolBalance(0, 0, 0, 0)
+            return SlipstreamWalletSummary(
+                arrayOf(
+                    SlipstreamAccountBalance(
+                        account.value,
+                        empty,
+                        empty.copy(spendableValue = available, watchOnlyValue = 100 - available),
+                        empty,
+                        0
+                    )
+                ),
+                100,
+                100,
+                null,
+                null,
+                0,
+                0,
+                0
+            )
+        }
 
         override fun notifyTxChange(handle: Long): Boolean = true
 
         override fun free(handle: Long) = Unit
     }
 
-    private class Harness {
+    @Test
+    fun stopped_wallet_observes_grants_and_revocations_without_polling_or_restart() =
+        runBlocking {
+            val provider = MutableSpendAuthorityProvider()
+            val h = Harness(provider)
+            val account = AccountUuid.new(ByteArray(16) { 1 })
+            h.native.fundedAccount = account
+            h.native.snapshot = snapshotOf(ENGINE_STATE_IDLE).copy(tipFresh = true)
+            h.engine.open(0)
+            h.engine.start(null, 0)
+            h.engine.stop()
+            h.engine.stopPolling()
+            val observer = h.engine.observeAuthority(this) { h.engine.refreshBalances() }
+            try {
+                val held = SpendAuthority(mapOf(account to AccountSpendAuthority(setOf(TransactionPool.ORCHARD))))
+                provider.update(held)
+                withTimeout(WAIT_MS) {
+                    h.engine.walletBalances.first { it?.get(account)?.orchard?.available == Zatoshi(100) }
+                }
+                provider.update(SpendAuthority.NONE)
+                withTimeout(WAIT_MS) {
+                    h.engine.walletBalances.first { it?.get(account)?.orchard?.watchOnly == Zatoshi(100) }
+                }
+                assertEquals(1, h.native.starts.get())
+                observer.cancelAndJoin()
+                val reads = h.native.summaryReads.get()
+                provider.update(held)
+                assertEquals(reads, h.native.summaryReads.get())
+            } finally {
+                observer.cancelAndJoin()
+                h.close()
+            }
+        }
+
+    @Test
+    fun suspended_prepare_seed_cannot_overwrite_new_revoked_native_summary() =
+        runBlocking {
+            val account = AccountUuid.new(ByteArray(16) { 1 })
+            val provider =
+                MutableSpendAuthorityProvider(
+                    SpendAuthority(mapOf(account to AccountSpendAuthority(setOf(TransactionPool.ORCHARD))))
+                )
+            val h = Harness(provider)
+            h.native.fundedAccount = account
+            h.native.snapshot = snapshotOf(ENGINE_STATE_IDLE).copy(tipFresh = true)
+            h.engine.open(0)
+            val resume = CompletableDeferred<Unit>()
+            val authorized = requireNotNull(h.engine.walletBalances.value)
+            try {
+                val seed =
+                    launch(start = CoroutineStart.UNDISPATCHED) {
+                        h.engine.seedBalances {
+                            resume.await()
+                            WalletSummary(authorized, BlockHeight(100), BlockHeight(100), ScanProgress(1, 1), null, 0u, 0u, 0u)
+                        }
+                    }
+                provider.update(SpendAuthority.NONE)
+                h.engine.refreshBalances()
+                resume.complete(Unit)
+                seed.join()
+                assertEquals(
+                    Zatoshi(0),
+                    h.engine.walletBalances.value!![account]!!
+                        .orchard.available
+                )
+                assertEquals(
+                    Zatoshi(100),
+                    h.engine.walletBalances.value!![account]!!
+                        .orchard.watchOnly
+                )
+            } finally {
+                h.close()
+            }
+        }
+
+    @Test
+    fun stopped_wallet_provider_updates_are_isolated() =
+        runBlocking {
+            val account = AccountUuid.new(ByteArray(16) { 1 })
+            val held = SpendAuthority(mapOf(account to AccountSpendAuthority(setOf(TransactionPool.ORCHARD))))
+            val a = MutableSpendAuthorityProvider(held)
+            val b = MutableSpendAuthorityProvider(held)
+            val first = Harness(a)
+            val second = Harness(b)
+            first.native.fundedAccount = account
+            second.native.fundedAccount = account
+            first.native.snapshot = snapshotOf(ENGINE_STATE_IDLE).copy(tipFresh = true)
+            second.native.snapshot = snapshotOf(ENGINE_STATE_IDLE).copy(tipFresh = true)
+            first.engine.open(0)
+            second.engine.open(0)
+            val observer = first.engine.observeAuthority(this) { first.engine.refreshBalances() }
+            try {
+                a.update(SpendAuthority.NONE)
+                withTimeout(WAIT_MS) {
+                    first.engine.walletBalances.first { it?.get(account)?.orchard?.watchOnly == Zatoshi(100) }
+                }
+                second.engine.refreshBalances()
+                assertEquals(
+                    Zatoshi(100),
+                    second.engine.walletBalances.value!![account]!!
+                        .orchard.available
+                )
+            } finally {
+                observer.cancelAndJoin()
+                first.close()
+                second.close()
+            }
+        }
+
+    private class Harness(
+        authorityProvider: SpendAuthorityProvider = SpendAuthorityProvider { SpendAuthority.NONE }
+    ) {
         val native = FakeNative()
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val engine =
@@ -88,7 +247,8 @@ class SlipstreamEngineStatusTest {
                 torDir = null,
                 scope = scope,
                 native = native,
-                pollIntervalMs = POLL_MS
+                pollIntervalMs = POLL_MS,
+                authorityProvider = authorityProvider
             )
         private val ticks = Channel<SlipstreamSnapshot>(Channel.UNLIMITED)
 
@@ -107,6 +267,45 @@ class SlipstreamEngineStatusTest {
 
         fun close() = engine.shutdown()
     }
+
+    @Test
+    fun poll_summaries_use_updated_authority_without_restarting_the_engine() =
+        runBlocking {
+            val provider = MutableSpendAuthorityProvider()
+            val h = Harness(provider)
+            try {
+                h.engine.open(totalMemoryBytes = 0)
+                h.engine.start(ufvk = null, birthday = 0)
+                h.engine.startPolling()
+                h.awaitTicks(2)
+                assertTrue(h.native.lastAuthority.isEmpty())
+
+                val account = AccountUuid.new(ByteArray(16) { 1 })
+                provider.update(
+                    SpendAuthority(mapOf(account to AccountSpendAuthority(setOf(TransactionPool.IRONWOOD))))
+                )
+                h.awaitTicks(2)
+                assertContentEquals(
+                    account.value,
+                    h.native.lastAuthority
+                        .single()
+                        .accountUuid
+                )
+                assertContentEquals(
+                    intArrayOf(4),
+                    h.native.lastAuthority
+                        .single()
+                        .pools
+                )
+
+                provider.update(SpendAuthority.NONE)
+                h.awaitTicks(2)
+                assertTrue(h.native.lastAuthority.isEmpty())
+                assertEquals(1, h.native.starts.get())
+            } finally {
+                h.close()
+            }
+        }
 
     /**
      * Regression (review 2026-10-23, M1): every stop-then-restart site of the synchronizer catches a failed

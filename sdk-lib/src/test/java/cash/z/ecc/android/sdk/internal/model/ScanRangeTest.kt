@@ -12,6 +12,14 @@ import kotlin.test.assertTrue
 
 class ScanRangeTest {
     @Test
+    fun anchor_priority_is_above_chain_tip_and_below_verification() {
+        val range = ScanRangeFixture.new(priority = SuggestScanRangePriority.Anchor.priority)
+        assertTrue { range.getSuggestScanRangePriority() == SuggestScanRangePriority.Anchor }
+        assertTrue { range.priority > SuggestScanRangePriority.ChainTip.priority }
+        assertTrue { range.priority < SuggestScanRangePriority.Verify.priority }
+    }
+
+    @Test
     fun get_suggest_scan_range_priority_test() {
         val scanRange =
             ScanRangeFixture.new(

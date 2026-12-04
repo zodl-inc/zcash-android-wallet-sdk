@@ -2,6 +2,7 @@
 
 package com.zodl.slipstream.internal
 
+import cash.z.ecc.android.sdk.internal.model.JniAccountSpendAuthority
 import com.zodl.slipstream.SlipstreamNative
 import com.zodl.slipstream.model.SlipstreamEvent
 import com.zodl.slipstream.model.SlipstreamSnapshot
@@ -46,7 +47,8 @@ internal interface EngineNative {
         handle: Long,
         trustedConfirmations: Int,
         untrustedConfirmations: Int,
-        allowZeroConfShielding: Boolean
+        allowZeroConfShielding: Boolean,
+        authority: Array<JniAccountSpendAuthority>
     ): SlipstreamWalletSummary?
 
     fun notifyTxChange(handle: Long): Boolean
@@ -85,9 +87,16 @@ internal interface EngineNative {
             handle: Long,
             trustedConfirmations: Int,
             untrustedConfirmations: Int,
-            allowZeroConfShielding: Boolean
+            allowZeroConfShielding: Boolean,
+            authority: Array<JniAccountSpendAuthority>
         ): SlipstreamWalletSummary? =
-            SlipstreamNative.walletSummary(handle, trustedConfirmations, untrustedConfirmations, allowZeroConfShielding)
+            SlipstreamNative.walletSummary(
+                handle,
+                trustedConfirmations,
+                untrustedConfirmations,
+                allowZeroConfShielding,
+                authority
+            )
 
         override fun notifyTxChange(handle: Long): Boolean = SlipstreamNative.notifyTxChange(handle)
 

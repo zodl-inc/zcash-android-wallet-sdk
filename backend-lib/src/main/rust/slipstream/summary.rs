@@ -43,6 +43,7 @@ use jni::sys::jobject;
 use rand::CryptoRng;
 use zcash_client_backend::data_api::WalletRead;
 use zcash_client_backend::data_api::WalletSummary;
+use zcash_client_backend::data_api::spend_authority::SpendAuthority;
 use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
 use zcash_client_sqlite::AccountUuid;
 use zcash_client_sqlite::WalletDb;
@@ -57,20 +58,28 @@ const JNI_ACCOUNT_BALANCE: &str = "com/zodl/slipstream/model/SlipstreamAccountBa
 const JNI_SCAN_PROGRESS: &str = "com/zodl/slipstream/model/SlipstreamScanProgress";
 const JNI_WALLET_SUMMARY: &str = "com/zodl/slipstream/model/SlipstreamWalletSummary";
 
-const POOL_BALANCE_CTOR: &str = "(JJJJ)V";
-const ACCOUNT_BALANCE_CTOR: &str = "([BLcom/zodl/slipstream/model/SlipstreamPoolBalance;Lcom/zodl/slipstream/model/SlipstreamPoolBalance;Lcom/zodl/slipstream/model/SlipstreamPoolBalance;J)V";
+const POOL_BALANCE_CTOR: &str = "(JJJJJ)V";
+const ACCOUNT_BALANCE_CTOR: &str = "([BLcom/zodl/slipstream/model/SlipstreamPoolBalance;Lcom/zodl/slipstream/model/SlipstreamPoolBalance;Lcom/zodl/slipstream/model/SlipstreamPoolBalance;JLcash/z/ecc/android/sdk/internal/model/JniPoolBalance;[Lcash/z/ecc/android/sdk/internal/model/JniScriptBalance;)V";
 const SCAN_PROGRESS_CTOR: &str = "(JJ)V";
 const WALLET_SUMMARY_CTOR: &str = "([Lcom/zodl/slipstream/model/SlipstreamAccountBalance;JJLcom/zodl/slipstream/model/SlipstreamScanProgress;Lcom/zodl/slipstream/model/SlipstreamScanProgress;JJJ)V";
 
 /// [E-1] One cached upstream wallet summary + the engine facts it was captured under. Refresh
-/// triggers: a range boundary (`ranges_completed` moved), a state change, or — outside a scan
-/// — the 2 s idle TTL. While Syncing between boundaries the cache is served as-is (the
-/// no-walk-while-scanning invariant). `pub(crate)` so the handle in `lib.rs` can hold it.
+/// triggers: a changed authority declaration, a range boundary, a state change, or — outside
+/// a scan — the 2 s idle TTL. While syncing between boundaries, an unchanged declaration
+/// serves the cache without another walk.
+#[derive(Clone)]
 pub(crate) struct SummaryCacheEntry {
     captured_at: Instant,
     ranges_completed: u64,
     state: u8,
     summary: WalletSummary<AccountUuid>,
+    authority: SpendAuthority<AccountUuid>,
+}
+
+impl SummaryCacheEntry {
+    fn for_authority(&self, authority: &SpendAuthority<AccountUuid>) -> Option<Self> {
+        (self.authority.accounts() == authority.accounts()).then(|| self.clone())
+    }
 }
 
 /// [E-1] Idle refresh TTL — matches the iOS/macOS reference idle/error refetch cadence.
@@ -85,6 +94,7 @@ pub(crate) fn wallet_summary_object<'local>(
     trusted: u32,
     untrusted: u32,
     allow_zero_conf_shielding: bool,
+    authority: &SpendAuthority<AccountUuid>,
 ) -> anyhow::Result<jobject> {
     let db_path = &handle.inner.wallet_db_path;
     let network = handle.inner.network;
@@ -98,20 +108,17 @@ pub(crate) fn wallet_summary_object<'local>(
     //     the state changed, or (outside a scan) the 2 s idle TTL elapsed — spawn ONE
     //     background walk (owns only clones + Arcs, so it is safe against `free` racing it)
     //     that swaps the cache for later calls.
-    // Between boundaries while Syncing NO walk runs: the no-walk-while-scanning invariant. The
-    // recovery-balance REPLACEMENT below is NOT cached — it re-reads the cheap view on every
-    // call, so a recovering host sees the per-tick climb.
+    // Between boundaries while syncing, an unchanged authority needs no walk. A changed authority
+    // invalidates the cache immediately, so a revoked capability cannot serve old spendable values.
+    // The recovery replacement below re-reads the cheap view on every call.
     let cached: Option<SummaryCacheEntry> = {
         let guard = handle
             .summary_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        guard.as_ref().map(|e| SummaryCacheEntry {
-            captured_at: e.captured_at,
-            ranges_completed: e.ranges_completed,
-            state: e.state,
-            summary: e.summary.clone(),
-        })
+        guard
+            .as_ref()
+            .and_then(|entry| entry.for_authority(authority))
     };
 
     let summary = match cached {
@@ -124,6 +131,7 @@ pub(crate) fn wallet_summary_object<'local>(
                 trusted,
                 untrusted,
                 allow_zero_conf_shielding,
+                authority,
             )?;
             if let Some(ref s) = walked {
                 *handle
@@ -134,6 +142,7 @@ pub(crate) fn wallet_summary_object<'local>(
                     ranges_completed: snap.ranges_completed,
                     state: snap.state,
                     summary: s.clone(),
+                    authority: authority.clone(),
                 });
             }
             match walked {
@@ -154,6 +163,7 @@ pub(crate) fn wallet_summary_object<'local>(
                 let inflight = Arc::clone(&handle.summary_refresh_inflight);
                 let thread_db_path = db_path.clone();
                 let (ranges_at, state_at) = (snap.ranges_completed, snap.state);
+                let thread_authority = authority.clone();
                 std::thread::spawn(move || {
                     if let Ok(Some(s)) = walk_summary(
                         crate::system_rng(),
@@ -162,6 +172,7 @@ pub(crate) fn wallet_summary_object<'local>(
                         trusted,
                         untrusted,
                         allow_zero_conf_shielding,
+                        &thread_authority,
                     ) {
                         *cache.lock().unwrap_or_else(|p| p.into_inner()) =
                             Some(SummaryCacheEntry {
@@ -169,6 +180,7 @@ pub(crate) fn wallet_summary_object<'local>(
                                 ranges_completed: ranges_at,
                                 state: state_at,
                                 summary: s,
+                                authority: thread_authority,
                             });
                     }
                     inflight.store(false, Ordering::SeqCst);
@@ -188,59 +200,89 @@ pub(crate) fn wallet_summary_object<'local>(
     };
 
     // ── per-account balances ────────────────────────────────────────────────────────────
-    // NOTE (deferred): this constructs ~5 JNI local refs per account. For many-account
-    // wallets a production port should wrap each iteration in `env.with_local_frame` (the
-    // array retains each element across the frame pop) to bound the local-reference table.
     let balances: Vec<_> = summary.account_balances().iter().collect();
     let acc_array =
         env.new_object_array(balances.len() as i32, JNI_ACCOUNT_BALANCE, JObject::null())?;
 
     for (i, (account_uuid, balance)) in balances.into_iter().enumerate() {
-        let uuid = account_uuid.expose_uuid();
-        let uuid_bytes = uuid.as_bytes();
+        env.with_local_frame(16, |env| -> anyhow::Result<()> {
+            let uuid = account_uuid.expose_uuid();
+            let uuid_bytes = uuid.as_bytes();
 
-        let obj = if is_recovering {
-            // Direction-B collapse (rust/src/ffi.rs:399): the whole clamped recovery net
-            // becomes orchard `spendableValue`, every other component zero; `total()` == net.
-            // ironwood is reported as a zero pool here deliberately (not a forward-field gap):
-            // the recovery net comes from `ext_slipstream_v_recovery_balance`
-            // (core/src/reconcile.rs:96-103), which sums pool-agnostic
-            // `v_transactions.account_balance_delta` — ironwood value is already folded into that
-            // single collapsed net, so surfacing it again as a pool object would double-count it.
-            let net = recovery_nets.get(uuid_bytes).copied().unwrap_or(0);
-            let sapling = pool_balance(env, 0, 0, 0, 0)?;
-            let orchard = pool_balance(env, net.max(0), 0, 0, 0)?;
-            let ironwood = pool_balance(env, 0, 0, 0, 0)?;
-            account_balance(env, uuid_bytes, &sapling, &orchard, &ironwood, 0)?
-        } else {
-            let sapling = pool_balance(
-                env,
-                zat(balance.sapling_balance().spendable_value()),
-                zat(balance.sapling_balance().change_pending_confirmation()),
-                zat(balance.sapling_balance().value_pending_spendability()),
-                zat(balance.sapling_balance().locked_value()),
-            )?;
-            let orchard = pool_balance(
-                env,
-                zat(balance.orchard_balance().spendable_value()),
-                zat(balance.orchard_balance().change_pending_confirmation()),
-                zat(balance.orchard_balance().value_pending_spendability()),
-                zat(balance.orchard_balance().locked_value()),
-            )?;
-            // Ironwood is read with the same `zcash_client_backend` accessors the mainline
-            // `encode_account_balance` uses (`balance.ironwood_balance()`, lib.rs:1647-1651), so
-            // the migrated Orchard→Ironwood funds recorded in the wallet DB surface here.
-            let ironwood = pool_balance(
-                env,
-                zat(balance.ironwood_balance().spendable_value()),
-                zat(balance.ironwood_balance().change_pending_confirmation()),
-                zat(balance.ironwood_balance().value_pending_spendability()),
-                zat(balance.ironwood_balance().locked_value()),
-            )?;
-            let unshielded = zat(balance.unshielded_balance().total());
-            account_balance(env, uuid_bytes, &sapling, &orchard, &ironwood, unshielded)?
-        };
-        env.set_object_array_element(&acc_array, i as i32, &obj)?;
+            let obj = if is_recovering {
+                // The pool-agnostic recovery net cannot establish a pool's spendable balance.
+                // Report it as watch-only value in the collapsed Orchard bucket; `total()` == net.
+                // ironwood is reported as a zero pool here deliberately (not a forward-field gap):
+                // the recovery net comes from `ext_slipstream_v_recovery_balance`
+                // (core/src/reconcile.rs:96-103), which sums pool-agnostic
+                // `v_transactions.account_balance_delta` — ironwood value is already folded into that
+                // single collapsed net, so surfacing it again as a pool object would double-count it.
+                let net = recovery_nets.get(uuid_bytes).copied().unwrap_or(0);
+                let sapling = pool_balance(env, 0, 0, 0, 0, 0)?;
+                // A pool-agnostic recovery net cannot establish authority for its individual outputs.
+                let orchard = pool_balance(env, 0, 0, 0, 0, net.max(0))?;
+                let ironwood = pool_balance(env, 0, 0, 0, 0, 0)?;
+                let transparent = crate::encode_pool_balance(
+                    env,
+                    &zcash_client_backend::data_api::Balance::ZERO,
+                )?;
+                let scripts =
+                    env.new_object_array(0, crate::JNI_SCRIPT_BALANCE, JObject::null())?;
+                account_balance(
+                    env,
+                    uuid_bytes,
+                    &sapling,
+                    &orchard,
+                    &ironwood,
+                    0,
+                    &transparent,
+                    &scripts,
+                )?
+            } else {
+                let sapling = pool_balance(
+                    env,
+                    zat(balance.sapling_balance().spendable_value()),
+                    zat(balance.sapling_balance().change_pending_confirmation()),
+                    zat(balance.sapling_balance().value_pending_spendability()),
+                    zat(balance.sapling_balance().locked_value()),
+                    zat(balance.sapling_balance().watch_only_value()),
+                )?;
+                let orchard = pool_balance(
+                    env,
+                    zat(balance.orchard_balance().spendable_value()),
+                    zat(balance.orchard_balance().change_pending_confirmation()),
+                    zat(balance.orchard_balance().value_pending_spendability()),
+                    zat(balance.orchard_balance().locked_value()),
+                    zat(balance.orchard_balance().watch_only_value()),
+                )?;
+                // Ironwood is read with the same `zcash_client_backend` accessors the mainline
+                // `encode_account_balance` uses (`balance.ironwood_balance()`, lib.rs:1647-1651), so
+                // the migrated Orchard→Ironwood funds recorded in the wallet DB surface here.
+                let ironwood = pool_balance(
+                    env,
+                    zat(balance.ironwood_balance().spendable_value()),
+                    zat(balance.ironwood_balance().change_pending_confirmation()),
+                    zat(balance.ironwood_balance().value_pending_spendability()),
+                    zat(balance.ironwood_balance().locked_value()),
+                    zat(balance.ironwood_balance().watch_only_value()),
+                )?;
+                let unshielded = zat(crate::transparent_total(balance));
+                let transparent = crate::encode_pool_balance(env, &balance.unshielded_balance())?;
+                let scripts = crate::encode_script_balances(env, balance, &network)?;
+                account_balance(
+                    env,
+                    uuid_bytes,
+                    &sapling,
+                    &orchard,
+                    &ironwood,
+                    unshielded,
+                    &transparent,
+                    &scripts,
+                )?
+            };
+            env.set_object_array_element(&acc_array, i as i32, &obj)?;
+            Ok(())
+        })?;
     }
 
     // ── scan / recovery progress ────────────────────────────────────────────────────────
@@ -315,11 +357,12 @@ fn walk_summary(
     trusted: u32,
     untrusted: u32,
     allow_zero_conf_shielding: bool,
+    authority: &SpendAuthority<AccountUuid>,
 ) -> anyhow::Result<Option<WalletSummary<AccountUuid>>> {
     let policy = build_policy(trusted, untrusted, allow_zero_conf_shielding)?;
     let db = WalletDb::for_path(db_path, network, SystemClock, rng)
         .map_err(|e| anyhow!("open wallet db: {e}"))?;
-    db.get_wallet_summary(policy)
+    db.get_wallet_summary(policy, authority)
         .map_err(|e| anyhow!("get_wallet_summary: {e}"))
 }
 
@@ -338,6 +381,7 @@ fn pool_balance<'local>(
     change_pending: i64,
     value_pending: i64,
     locked: i64,
+    watch_only: i64,
 ) -> anyhow::Result<JObject<'local>> {
     Ok(env.new_object(
         JNI_POOL_BALANCE,
@@ -347,6 +391,7 @@ fn pool_balance<'local>(
             JValue::Long(change_pending),
             JValue::Long(value_pending),
             JValue::Long(locked),
+            JValue::Long(watch_only),
         ],
     )?)
 }
@@ -358,6 +403,8 @@ fn account_balance<'local>(
     orchard: &JObject,
     ironwood: &JObject,
     unshielded: i64,
+    transparent: &JObject,
+    scripts: &JObject,
 ) -> anyhow::Result<JObject<'local>> {
     let uuid_arr = env.byte_array_from_slice(uuid)?;
     Ok(env.new_object(
@@ -370,6 +417,8 @@ fn account_balance<'local>(
             JValue::Object(orchard),
             JValue::Object(ironwood),
             JValue::Long(unshielded),
+            JValue::Object(transparent),
+            JValue::Object(scripts),
         ],
     )?)
 }
@@ -413,11 +462,57 @@ fn read_recovery_nets(
     Ok(nets)
 }
 
-// Hermetic host tests (no JVM, no database, no new dependencies) for `build_policy`'s pure
-// validation logic.
+// Hermetic host tests for policy validation and authority-scoped caching.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_balances_cannot_be_reused_under_a_changed_authority() {
+        use crate::send_max::tests::{NOTE_VALUE, Received, ironwood_active_network, wallet_with};
+        use zcash_client_backend::data_api::Account as _;
+
+        let wallet = wallet_with(ironwood_active_network(), &[Received::Orchard(NOTE_VALUE)]);
+        let account = wallet.test_account().unwrap().id();
+        let held = crate::spend_authority::all_derived_pools(account);
+        let revoked = SpendAuthority::none();
+        let summary = |authority: &SpendAuthority<AccountUuid>| {
+            wallet
+                .wallet()
+                .get_wallet_summary(ConfirmationsPolicy::default(), authority)
+                .unwrap()
+                .unwrap()
+        };
+        let cache = SummaryCacheEntry {
+            captured_at: Instant::now(),
+            ranges_completed: 1,
+            state: 3,
+            summary: summary(&held),
+            authority: held.clone(),
+        };
+        assert!(
+            cache
+                .for_authority(&crate::spend_authority::all_derived_pools(account))
+                .is_some()
+        );
+        assert!(cache.for_authority(&revoked).is_none());
+        let watch_only = SummaryCacheEntry {
+            summary: summary(&revoked),
+            authority: revoked.clone(),
+            ..cache
+        };
+        let current = watch_only.for_authority(&revoked).unwrap();
+        let orchard = current.summary.account_balances()[&account].orchard_balance();
+        assert_eq!(
+            orchard.spendable_value(),
+            zcash_protocol::value::Zatoshis::ZERO
+        );
+        assert_eq!(
+            orchard.watch_only_value(),
+            zcash_protocol::value::Zatoshis::const_from_u64(NOTE_VALUE)
+        );
+        assert!(watch_only.for_authority(&held).is_none());
+    }
 
     #[test]
     fn build_policy_both_zero_uses_the_zip_315_defaults() {

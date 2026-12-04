@@ -72,6 +72,7 @@ import org.junit.Test
 import org.mockito.ArgumentCaptor
 import org.mockito.Mockito.after
 import org.mockito.Mockito.clearInvocations
+import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.inOrder
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
@@ -2582,6 +2583,13 @@ class SlipstreamSynchronizerLifecycleTest {
         `when`(engine.lastSnapshot).thenReturn(lastSnapshotOverride ?: MutableStateFlow<SlipstreamSnapshot?>(null))
         `when`(transactionsController.allTransactions).thenReturn(flowOf(emptyList()))
         runBlocking { `when`(engine.stopForWalletChange()).thenReturn(true) }
+        runBlocking {
+            doAnswer { invocation ->
+                val readSummary = invocation.getArgument<suspend () -> WalletSummary?>(0)
+                runBlocking { readSummary()?.let { engine.walletBalances.value = it.accountBalances } }
+                Unit
+            }.`when`(engine).seedBalances(org.mockito.ArgumentMatchers.any<suspend () -> WalletSummary?>() ?: { null })
+        }
 
         return SlipstreamSynchronizer(
             context = mock(Context::class.java),

@@ -253,6 +253,7 @@ class GiftCardRedeemersTest {
             isTorEnabled: Boolean,
             isExchangeRateEnabled: Boolean,
             ohttpClientTraceIdPrefix: String?,
+            spendAuthorityProvider: cash.z.ecc.android.sdk.model.SpendAuthorityProvider,
         ): CloseableSynchronizer = error("Not a gift card operation")
 
         override suspend fun erase(

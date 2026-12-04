@@ -13,7 +13,11 @@ import cash.z.ecc.android.sdk.internal.Twig
 import cash.z.ecc.android.sdk.internal.deriveUnifiedSpendingKey
 import cash.z.ecc.android.sdk.internal.jni.RustDerivationTool
 import cash.z.ecc.android.sdk.model.Account
+import cash.z.ecc.android.sdk.model.AccountSpendAuthority
 import cash.z.ecc.android.sdk.model.BlockHeight
+import cash.z.ecc.android.sdk.model.SpendAuthority
+import cash.z.ecc.android.sdk.model.SpendAuthorityProvider
+import cash.z.ecc.android.sdk.model.TransactionPool
 import cash.z.ecc.android.sdk.model.Zatoshi
 import cash.z.ecc.android.sdk.model.ZcashNetwork
 import co.electriccoin.lightwallet.client.model.LightWalletEndpoint
@@ -80,7 +84,11 @@ class TestWallet(
             walletInitMode = WalletInitMode.ExistingWallet,
             zcashNetwork = network,
             isTorEnabled = false,
-            isExchangeRateEnabled = false
+            isExchangeRateEnabled = false,
+            spendAuthorityProvider =
+                SpendAuthorityProvider {
+                    SpendAuthority(mapOf(account.accountUuid to AccountSpendAuthority(TransactionPool.entries.toSet())))
+                }
         ) as SdkSynchronizer
 
     val available get() =

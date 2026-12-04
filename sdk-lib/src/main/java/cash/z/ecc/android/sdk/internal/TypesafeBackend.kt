@@ -37,6 +37,11 @@ import cash.z.ecc.android.sdk.model.ZcashNetwork
 
 @Suppress("TooManyFunctions")
 internal interface TypesafeBackend {
+    val authorityProvider: cash.z.ecc.android.sdk.model.SpendAuthorityProvider
+        get() =
+            cash.z.ecc.android.sdk.model
+                .SpendAuthorityProvider { cash.z.ecc.android.sdk.model.SpendAuthority.NONE }
+
     val backend: Backend
 
     val network: ZcashNetwork

@@ -8,6 +8,8 @@ import cash.z.ecc.android.sdk.OpenedCardWallet
 import cash.z.ecc.android.sdk.WalletInitMode
 import cash.z.ecc.android.sdk.model.AccountCreateSetup
 import cash.z.ecc.android.sdk.model.BlockHeight
+import cash.z.ecc.android.sdk.model.SpendAuthority
+import cash.z.ecc.android.sdk.model.SpendAuthorityProvider
 import cash.z.ecc.android.sdk.model.ZcashNetwork
 import co.electriccoin.lightwallet.client.model.LightWalletEndpoint
 
@@ -30,6 +32,7 @@ internal interface SynchronizerEngineFactory {
         isTorEnabled: Boolean,
         isExchangeRateEnabled: Boolean,
         ohttpClientTraceIdPrefix: String? = null,
+        spendAuthorityProvider: SpendAuthorityProvider = SpendAuthorityProvider { SpendAuthority.NONE },
     ): CloseableSynchronizer
 
     suspend fun erase(

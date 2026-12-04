@@ -59,8 +59,10 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_VotingRustBackend_get
     snapshot_height: jlong,
     network_id: jint,
     account_uuid_bytes: JByteArray<'local>,
+    authority: JObjectArray<'local>,
 ) -> jobjectArray {
     let res = catch_unwind(&mut env, |env| {
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
         use zcash_client_backend::data_api::WalletRead;
         use zcash_protocol::consensus::BlockHeight;
 
@@ -71,9 +73,13 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_VotingRustBackend_get
             java_fixed_bytes::<ACCOUNT_UUID_BYTES>(env, &account_uuid_bytes, "accountUuidBytes")?;
         let account_uuid = uuid::Uuid::from_bytes(account_uuid_bytes).to_string();
 
-        let wallet_db = SqliteWalletDbOpener::new(path, network)
-            .open_for_read()
-            .map_err(|e| anyhow!("open wallet database: {}", e))?;
+        let wallet_db = super::wallet_access::AuthorizedVotingWalletOpener::new(
+            SqliteWalletDbOpener::new(path, network),
+            zcash_client_sqlite::AccountUuid::from_uuid(uuid::Uuid::from_bytes(account_uuid_bytes)),
+            &authority,
+        )
+        .open_for_read()
+        .map_err(|e| anyhow!("open wallet database: {}", e))?;
 
         let fully_scanned_height = wallet_db
             .block_fully_scanned()
@@ -239,10 +245,17 @@ mod tests {
     /// Real-data proof for `getWalletNotesNative`'s actual logic: builds a real, on-disk
     /// wallet DB with one account and one real, mined, unspent Ironwood note, then exercises
     /// exactly the sequence the JNI entrypoint above runs after decoding its JNI arguments
-    /// ([`SqliteWalletDbOpener::open_for_read`], [`require_fully_scanned_to_snapshot`],
+    /// (the authorized wallet opener, [`require_fully_scanned_to_snapshot`],
     /// `voting::selection::select_snapshot_note_infos`) at `snapshot_height_u32` and asserts a
     /// real, sane note comes back -- not a mock standing in for "does the function exist".
     fn assert_real_ironwood_note_selected_at(snapshot_height_u32: u32) {
+        use super::super::wallet_access::AuthorizedVotingWalletOpener;
+        use std::collections::{BTreeSet, HashMap};
+        use zcash_client_backend::data_api::spend_authority::{
+            AccountSpendAuthority, SpendAuthority,
+        };
+        use zcash_protocol::PoolType;
+
         // Regtest, not Testnet/Mainnet: `zcash_voting::selection::select_snapshot_note_infos`
         // (via `VotingShieldedProtocol::for_height`) only recognizes the Ironwood/V3 pool from
         // the NU6.3 activation height onward, and this pin's real Testnet/Mainnet consensus
@@ -302,15 +315,33 @@ mod tests {
         };
         drop(conn);
 
-        let wallet_db = SqliteWalletDbOpener::new(
+        let opener = SqliteWalletDbOpener::new(
             db_path
                 .to_str()
                 .expect("test db path is valid UTF-8")
                 .to_string(),
             network,
-        )
-        .open_for_read()
-        .expect("reopen wallet db read-only");
+        );
+        let for_pool = |pool| {
+            SpendAuthority::new(HashMap::from([(
+                account_uuid,
+                AccountSpendAuthority::for_pools(BTreeSet::from([pool])),
+            )]))
+        };
+        for authority in [SpendAuthority::none(), for_pool(PoolType::ORCHARD)] {
+            assert!(
+                matches!(
+                    AuthorizedVotingWalletOpener::new(opener.clone(), account_uuid, &authority)
+                        .open_for_read(),
+                    Err(voting::types::VotingError::InvalidInput { .. })
+                ),
+                "stored viewing keys and Orchard capability do not authorize Ironwood voting"
+            );
+        }
+        let wallet_db =
+            AuthorizedVotingWalletOpener::new(opener, account_uuid, &for_pool(PoolType::IRONWOOD))
+                .open_for_read()
+                .expect("reopen wallet db read-only");
 
         let fully_scanned_height = wallet_db
             .block_fully_scanned()

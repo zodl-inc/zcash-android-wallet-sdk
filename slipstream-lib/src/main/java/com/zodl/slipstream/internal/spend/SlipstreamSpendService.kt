@@ -8,6 +8,7 @@ import cash.z.ecc.android.sdk.internal.Backend
 import cash.z.ecc.android.sdk.internal.ext.clearContents
 import cash.z.ecc.android.sdk.internal.ext.requireSingleStepForPczt
 import cash.z.ecc.android.sdk.internal.ext.toProposalException
+import cash.z.ecc.android.sdk.internal.toBackendEncoding
 import cash.z.ecc.android.sdk.internal.transaction.MigrationTransactionMarks
 import cash.z.ecc.android.sdk.internal.transaction.submitTransaction
 import cash.z.ecc.android.sdk.model.Account
@@ -19,6 +20,8 @@ import cash.z.ecc.android.sdk.model.Pczt
 import cash.z.ecc.android.sdk.model.Proposal
 import cash.z.ecc.android.sdk.model.RecipientAddress
 import cash.z.ecc.android.sdk.model.SdkFlags
+import cash.z.ecc.android.sdk.model.SpendAuthority
+import cash.z.ecc.android.sdk.model.SpendAuthorityProvider
 import cash.z.ecc.android.sdk.model.TransactionSizeBound
 import cash.z.ecc.android.sdk.model.TransactionSubmitResult
 import cash.z.ecc.android.sdk.model.UnifiedSpendingKey
@@ -61,7 +64,8 @@ internal class SlipstreamSpendService(
     private val ensureSaplingParams: suspend () -> Unit,
     private val readRawTransaction: suspend (FirstClassByteArray) -> FirstClassByteArray,
     /** The wallet's migration marks (see [MigrationTransactionMarks]); in memory by default (tests). */
-    private val migrationMarks: MigrationTransactionMarks = MigrationTransactionMarks(null, "")
+    private val migrationMarks: MigrationTransactionMarks = MigrationTransactionMarks(null, ""),
+    private val authorityProvider: SpendAuthorityProvider = SpendAuthorityProvider { SpendAuthority.NONE }
 ) {
     @Throws(
         TransactionEncoderException.InsufficientFundsException::class,
@@ -85,7 +89,8 @@ internal class SlipstreamSpendService(
                     recipient,
                     amount.value,
                     memo.toMemoBytesOrNull(),
-                    sizeBound.toBackendEncoding()
+                    sizeBound.toBackendEncoding(),
+                    authorityProvider.snapshot().toBackendEncoding()
                 )
             )
         }.getOrElse {
@@ -119,7 +124,8 @@ internal class SlipstreamSpendService(
                     account.accountUuid.value,
                     recipient.encoding,
                     memo?.asMemoBytes()?.bytes?.byteArray,
-                    sizeBound.toBackendEncoding()
+                    sizeBound.toBackendEncoding(),
+                    authorityProvider.snapshot().toBackendEncoding()
                 )
             )
         }.getOrElse {
@@ -140,7 +146,14 @@ internal class SlipstreamSpendService(
         sizeBound: TransactionSizeBound = TransactionSizeBound.CONSENSUS
     ): Proposal =
         runCatchingCancellable {
-            Proposal.fromUnsafe(backend.proposeTransferFromUri(account.accountUuid.value, uri, sizeBound.toBackendEncoding()))
+            Proposal.fromUnsafe(
+                backend.proposeTransferFromUri(
+                    account.accountUuid.value,
+                    uri,
+                    sizeBound.toBackendEncoding(),
+                    authorityProvider.snapshot().toBackendEncoding()
+                )
+            )
         }.getOrElse {
             throw it.toProposalException(TransactionEncoderException::ProposalFromUriException)
         }
@@ -159,8 +172,13 @@ internal class SlipstreamSpendService(
     ): Proposal? =
         runCatchingCancellable {
             backend
-                .proposeShielding(account.accountUuid.value, shieldingThreshold.value, memo.toMemoBytesOrNull(), transparentReceiver)
-                ?.let(Proposal::fromUnsafe)
+                .proposeShielding(
+                    account.accountUuid.value,
+                    shieldingThreshold.value,
+                    memo.toMemoBytesOrNull(),
+                    transparentReceiver,
+                    authorityProvider.snapshot().toBackendEncoding()
+                )?.let(Proposal::fromUnsafe)
         }.getOrElse {
             throw it.toProposalException(TransactionEncoderException::ProposalShieldingException)
         }
@@ -176,7 +194,12 @@ internal class SlipstreamSpendService(
     )
     suspend fun proposeOrchardToIronwoodMigration(account: Account): Proposal =
         runCatchingCancellable {
-            Proposal.fromUnsafe(backend.proposeOrchardToIronwoodMigration(account.accountUuid.value))
+            Proposal.fromUnsafe(
+                backend.proposeOrchardToIronwoodMigration(
+                    account.accountUuid.value,
+                    authorityProvider.snapshot().toBackendEncoding()
+                )
+            )
         }.getOrElse {
             throw it.toProposalException(TransactionEncoderException::ProposalFromParametersException)
         }.also { migrationMarks.markProposal(it) }
@@ -204,7 +227,8 @@ internal class SlipstreamSpendService(
                         proposal.toUnsafe(),
                         uskBytes,
                         discardOvk = ovkPolicy == OvkPolicy.Discard,
-                        sizeBound = sizeBound.toBackendEncoding()
+                        sizeBound = sizeBound.toBackendEncoding(),
+                        authority = authorityProvider.snapshot().toBackendEncoding()
                     )
                 } finally {
                     uskBytes.clearContents()
@@ -231,11 +255,17 @@ internal class SlipstreamSpendService(
         sizeBound: TransactionSizeBound = TransactionSizeBound.CONSENSUS
     ): Pczt {
         proposal.requireSingleStepForPczt()
-        return Pczt(backend.createPcztFromProposal(accountUuid.value, proposal.toUnsafe(), sizeBound.toBackendEncoding()))
-            .also { pczt ->
-                // Marked by its transaction id, which signing and proving do not change, however the PCZT is carried.
-                migrationMarks.markPcztOf(proposal, pczt)
-            }
+        return Pczt(
+            backend.createPcztFromProposal(
+                accountUuid.value,
+                proposal.toUnsafe(),
+                sizeBound.toBackendEncoding(),
+                authorityProvider.snapshot().toBackendEncoding()
+            )
+        ).also { pczt ->
+            // Marked by its transaction id, which signing and proving do not change, however the PCZT is carried.
+            migrationMarks.markPcztOf(proposal, pczt)
+        }
     }
 
     suspend fun redactPcztForSigner(pczt: Pczt): Pczt = Pczt(backend.redactPcztForSigner(pczt.toByteArray()))
@@ -261,7 +291,8 @@ internal class SlipstreamSpendService(
             engine.notifyTxChange()
         }
 
-    suspend fun getTransparentBalance(tAddr: String): Zatoshi = Zatoshi(backend.getTotalTransparentBalance(tAddr))
+    suspend fun getTransparentBalance(tAddr: String): Zatoshi =
+        Zatoshi(backend.getTotalTransparentBalance(tAddr, authorityProvider.snapshot().toBackendEncoding()))
 }
 
 private fun String.toMemoBytesOrNull(): ByteArray? = takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)

@@ -179,9 +179,15 @@ interface VotingSdk {
          * Constructs the real, Rust-backed [VotingSdk]. No Android [android.content.Context] is needed at
          * this layer.
          */
-        fun new(): VotingSdk =
-            cash.z.ecc.android.sdk.internal
-                .VotingSdkImpl()
+        fun new(
+            spendAuthorityProvider: cash.z.ecc.android.sdk.model.SpendAuthorityProvider =
+                cash.z.ecc.android.sdk.model
+                    .SpendAuthorityProvider { cash.z.ecc.android.sdk.model.SpendAuthority.NONE }
+        ): VotingSdk =
+            cash.z.ecc.android.sdk.internal.VotingSdkImpl(
+                cash.z.ecc.android.sdk.internal
+                    .TypesafeVotingBackendImpl(spendAuthorityProvider)
+            )
     }
 }
 

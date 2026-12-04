@@ -29,11 +29,14 @@ import cash.z.ecc.android.sdk.internal.model.voting.JniSnapshotBundlePrecomputeR
 import cash.z.ecc.android.sdk.internal.model.voting.JniVotingHotkey
 import cash.z.ecc.android.sdk.internal.model.voting.JniWitnessData
 import cash.z.ecc.android.sdk.internal.model.voting.RoundDriveProgressListener
+import cash.z.ecc.android.sdk.model.SpendAuthority
+import cash.z.ecc.android.sdk.model.SpendAuthorityProvider
 
 @Suppress("TooManyFunctions", "LongParameterList")
 internal class TypesafeVotingBackendImpl(
+    spendAuthorityProvider: SpendAuthorityProvider = SpendAuthorityProvider { SpendAuthority.NONE },
     private val rustBackendFactory: suspend () -> VotingBackendBridge = {
-        RustVotingBackendBridge(VotingRustBackend.new())
+        RustVotingBackendBridge(VotingRustBackend.new { spendAuthorityProvider.snapshot().toBackendEncoding() })
     }
 ) : TypesafeVotingBackend {
     private val rustBackendLazy =

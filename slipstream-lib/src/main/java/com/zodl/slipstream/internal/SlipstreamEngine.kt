@@ -3,12 +3,17 @@
 package com.zodl.slipstream.internal
 
 import cash.z.ecc.android.sdk.Synchronizer.Status
+import cash.z.ecc.android.sdk.internal.AuthorityBalanceGate
 import cash.z.ecc.android.sdk.internal.Twig
 import cash.z.ecc.android.sdk.internal.model.ConfirmationsPolicy
+import cash.z.ecc.android.sdk.internal.model.WalletSummary
+import cash.z.ecc.android.sdk.internal.toBackendEncoding
 import cash.z.ecc.android.sdk.model.AccountBalance
 import cash.z.ecc.android.sdk.model.AccountUuid
 import cash.z.ecc.android.sdk.model.BlockHeight
 import cash.z.ecc.android.sdk.model.PercentDecimal
+import cash.z.ecc.android.sdk.model.SpendAuthority
+import cash.z.ecc.android.sdk.model.SpendAuthorityProvider
 import co.electriccoin.lightwallet.client.model.LightWalletEndpoint
 import com.zodl.slipstream.SlipstreamSyncException
 import com.zodl.slipstream.model.SlipstreamSnapshot
@@ -43,12 +48,34 @@ internal class SlipstreamEngine(
     /** The native binding; a test supplies a fake (see [EngineNative]). */
     private val native: EngineNative = EngineNative.Jni,
     /** The poll period; `HOSTING.md` section 9's 2 s in production, shorter in tests. */
-    private val pollIntervalMs: Long = POLL_INTERVAL_MS
+    private val pollIntervalMs: Long = POLL_INTERVAL_MS,
+    private val authorityProvider: SpendAuthorityProvider = SpendAuthorityProvider { SpendAuthority.NONE }
 ) {
     private var handle: Long = 0L
     private var gate = PollGate.INITIAL
     private var errorGate = ErrorEpisodeGate.INITIAL
     private var pollJob: Job? = null
+    private val balanceGate = AuthorityBalanceGate(authorityProvider)
+
+    fun observeAuthority(scope: CoroutineScope, refresh: suspend () -> Unit) = balanceGate.observe(scope, refresh)
+
+    suspend fun seedBalances(readSummary: suspend () -> WalletSummary?) {
+        val read = balanceGate.capture()
+        readSummary()?.let { summary ->
+            balanceGate.publish(read) { walletBalances.value = summary.accountBalances }
+        }
+    }
+
+    /** Local balance refresh; does not start scanning, polling, or transaction resubmission. */
+    suspend fun refreshBalances(): Boolean =
+        withContext(SlipstreamDispatchers.SLIPSTREAM_IO) {
+            if (handle == 0L) {
+                false
+            } else {
+                refreshBalances(native.snapshot(handle))
+                true
+            }
+        }
 
     /** Guards [pollJob] across [startPolling]/[stopPolling] (see [stopPolling]); never the engine itself. */
     private val pollLock = Any()
@@ -250,21 +277,7 @@ internal class SlipstreamEngine(
             )
         }
 
-        val summary =
-            native.walletSummary(
-                handle = handle,
-                trustedConfirmations = ConfirmationsPolicy.TRUSTED_CONFIRMATIONS,
-                untrustedConfirmations = ConfirmationsPolicy.UNTRUSTED_CONFIRMATIONS,
-                allowZeroConfShielding = ConfirmationsPolicy.ALLOW_ZERO_CONF_SHIELDING
-            )
-        summary?.let {
-            walletBalances.value =
-                it.toAccountBalances(
-                    isRecovering = snap.isRecovering,
-                    tipFresh = effectiveTipFresh(snap.tipFresh, staleTipTicks)
-                )
-            fullyScannedHeight.value = it.fullyScannedHeight.takeIf { height -> height > 0 }?.let(BlockHeight::new)
-        }
+        refreshBalances(snap)
         staleTipTicks = if (snap.tipFresh) 0 else staleTipTicks + 1
 
         if (snap.chainTip > 0) networkHeight.value = BlockHeight.new(snap.chainTip)
@@ -280,6 +293,28 @@ internal class SlipstreamEngine(
         if (decision.requeryTransactions) requeryTicks.tryEmit(Unit)
 
         onTick?.invoke(snap)
+    }
+
+    private fun refreshBalances(snap: SlipstreamSnapshot) {
+        val read = balanceGate.capture()
+        val summary =
+            native.walletSummary(
+                handle = handle,
+                trustedConfirmations = ConfirmationsPolicy.TRUSTED_CONFIRMATIONS,
+                untrustedConfirmations = ConfirmationsPolicy.UNTRUSTED_CONFIRMATIONS,
+                allowZeroConfShielding = ConfirmationsPolicy.ALLOW_ZERO_CONF_SHIELDING,
+                authority = read.authority.toBackendEncoding()
+            )
+        summary?.let {
+            balanceGate.publish(read) {
+                walletBalances.value =
+                    it.toAccountBalances(
+                        isRecovering = snap.isRecovering,
+                        tipFresh = effectiveTipFresh(snap.tipFresh, staleTipTicks)
+                    )
+                fullyScannedHeight.value = it.fullyScannedHeight.takeIf { height -> height > 0 }?.let(BlockHeight::new)
+            }
+        }
     }
 
     /**

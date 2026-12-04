@@ -64,6 +64,9 @@ class WalletCoordinator(
     val accountName: String,
     val keySource: String?,
     val ohttpClientTraceIdPrefix: String? = null,
+    val spendAuthorityProvider: cash.z.ecc.android.sdk.model.SpendAuthorityProvider =
+        cash.z.ecc.android.sdk.model
+            .SpendAuthorityProvider { cash.z.ecc.android.sdk.model.SpendAuthority.NONE },
 ) {
     private val applicationContext = context.applicationContext
 
@@ -145,7 +148,8 @@ class WalletCoordinator(
                                     walletInitMode = persistableWallet.walletInitMode,
                                     isTorEnabled = isTorEnabled == true,
                                     isExchangeRateEnabled = isExchangeRateEnabled == true,
-                                    ohttpClientTraceIdPrefix = ohttpClientTraceIdPrefix
+                                    ohttpClientTraceIdPrefix = ohttpClientTraceIdPrefix,
+                                    spendAuthorityProvider = spendAuthorityProvider
                                 )
 
                             trySend(InternalSynchronizerStatus.Available(closeableSynchronizer))

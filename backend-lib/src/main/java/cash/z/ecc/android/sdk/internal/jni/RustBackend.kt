@@ -8,6 +8,7 @@ import cash.z.ecc.android.sdk.internal.ext.requireNonNegative
 import cash.z.ecc.android.sdk.internal.ext.requireValidHeight
 import cash.z.ecc.android.sdk.internal.model.JniAccount
 import cash.z.ecc.android.sdk.internal.model.JniAccountKeyOverlap
+import cash.z.ecc.android.sdk.internal.model.JniAccountSpendAuthority
 import cash.z.ecc.android.sdk.internal.model.JniAccountUsk
 import cash.z.ecc.android.sdk.internal.model.JniBlockMeta
 import cash.z.ecc.android.sdk.internal.model.JniRewindResult
@@ -280,11 +281,15 @@ class RustBackend private constructor(
             )
         }
 
-    override suspend fun getTotalTransparentBalance(address: String): Long =
+    override suspend fun getTotalTransparentBalance(
+        address: String,
+        authority: Array<JniAccountSpendAuthority>
+    ): Long =
         withContext(SdkDispatchers.DATABASE_IO) {
             getTotalTransparentBalance(
                 dataDbFile.absolutePath,
                 address,
+                authority,
                 networkId = networkId
             )
         }
@@ -384,10 +389,11 @@ class RustBackend private constructor(
             }
         }
 
-    override suspend fun getWalletSummary(): JniWalletSummary? =
+    override suspend fun getWalletSummary(authority: Array<JniAccountSpendAuthority>): JniWalletSummary? =
         withContext(SdkDispatchers.DATABASE_IO) {
             getWalletSummary(
                 dataDbFile.absolutePath,
+                authority,
                 networkId = networkId
             )
         }
@@ -450,7 +456,8 @@ class RustBackend private constructor(
     override suspend fun proposeTransferFromUri(
         accountUuid: ByteArray,
         uri: String,
-        sizeBound: LongArray?
+        sizeBound: LongArray?,
+        authority: Array<JniAccountSpendAuthority>
     ): ProposalUnsafe =
         withContext(SdkDispatchers.DATABASE_IO) {
             ProposalUnsafe.parse(
@@ -459,6 +466,7 @@ class RustBackend private constructor(
                     accountUuid,
                     uri,
                     sizeBound,
+                    authority,
                     networkId = networkId,
                 )
             )
@@ -469,7 +477,8 @@ class RustBackend private constructor(
         to: String,
         value: Long,
         memo: ByteArray?,
-        sizeBound: LongArray?
+        sizeBound: LongArray?,
+        authority: Array<JniAccountSpendAuthority>
     ): ProposalUnsafe =
         withContext(SdkDispatchers.DATABASE_IO) {
             ProposalUnsafe.parse(
@@ -480,17 +489,22 @@ class RustBackend private constructor(
                     value,
                     memo,
                     sizeBound,
+                    authority,
                     networkId = networkId,
                 )
             )
         }
 
-    override suspend fun proposeOrchardToIronwoodMigration(accountUuid: ByteArray): ProposalUnsafe =
+    override suspend fun proposeOrchardToIronwoodMigration(
+        accountUuid: ByteArray,
+        authority: Array<JniAccountSpendAuthority>
+    ): ProposalUnsafe =
         withContext(SdkDispatchers.DATABASE_IO) {
             ProposalUnsafe.parse(
                 proposeOrchardToIronwoodMigration(
                     dataDbFile.absolutePath,
                     accountUuid,
+                    authority,
                     networkId = networkId,
                 )
             )
@@ -500,7 +514,8 @@ class RustBackend private constructor(
         accountUuid: ByteArray,
         shieldingThreshold: Long,
         memo: ByteArray?,
-        transparentReceiver: String?
+        transparentReceiver: String?,
+        authority: Array<JniAccountSpendAuthority>
     ): ProposalUnsafe? =
         withContext(SdkDispatchers.DATABASE_IO) {
             proposeShielding(
@@ -509,6 +524,7 @@ class RustBackend private constructor(
                 shieldingThreshold,
                 memo,
                 transparentReceiver,
+                authority,
                 networkId = networkId,
             )?.let {
                 ProposalUnsafe.parse(
@@ -521,7 +537,8 @@ class RustBackend private constructor(
         accountUuid: ByteArray,
         to: String,
         memo: ByteArray?,
-        sizeBound: LongArray?
+        sizeBound: LongArray?,
+        authority: Array<JniAccountSpendAuthority>
     ): ProposalUnsafe =
         withContext(SdkDispatchers.DATABASE_IO) {
             ProposalUnsafe.parse(
@@ -531,6 +548,7 @@ class RustBackend private constructor(
                     to,
                     memo,
                     sizeBound,
+                    authority,
                     networkId = networkId,
                 )
             )
@@ -540,7 +558,8 @@ class RustBackend private constructor(
         proposal: ProposalUnsafe,
         unifiedSpendingKey: ByteArray,
         discardOvk: Boolean,
-        sizeBound: LongArray?
+        sizeBound: LongArray?,
+        authority: Array<JniAccountSpendAuthority>
     ): List<ByteArray> =
         withContext(SdkDispatchers.DATABASE_IO) {
             createProposedTransactions(
@@ -551,6 +570,7 @@ class RustBackend private constructor(
                 outputParamsPath = saplingOutputFile.absolutePath,
                 discardOvk = discardOvk,
                 sizeBound = sizeBound,
+                authority = authority,
                 networkId = networkId
             ).asList()
         }
@@ -567,7 +587,8 @@ class RustBackend private constructor(
     override suspend fun createPcztFromProposal(
         accountUuid: ByteArray,
         proposal: ProposalUnsafe,
-        sizeBound: LongArray?
+        sizeBound: LongArray?,
+        authority: Array<JniAccountSpendAuthority>
     ): ByteArray =
         withContext(SdkDispatchers.DATABASE_IO) {
             createPcztFromProposal(
@@ -575,6 +596,7 @@ class RustBackend private constructor(
                 accountUuid = accountUuid,
                 proposal = proposal.toByteArray(),
                 sizeBound = sizeBound,
+                authority = authority,
                 networkId = networkId
             )
         }
@@ -903,6 +925,7 @@ class RustBackend private constructor(
         private external fun getTotalTransparentBalance(
             pathDataDb: String,
             taddr: String,
+            authority: Array<JniAccountSpendAuthority>,
             networkId: Int
         ): Long
 
@@ -991,6 +1014,7 @@ class RustBackend private constructor(
         @JvmStatic
         private external fun getWalletSummary(
             dbDataPath: String,
+            authority: Array<JniAccountSpendAuthority>,
             networkId: Int
         ): JniWalletSummary?
 
@@ -1060,11 +1084,13 @@ class RustBackend private constructor(
         )
 
         @JvmStatic
+        @Suppress("LongParameterList")
         private external fun proposeTransferFromUri(
             dbDataPath: String,
             accountUuid: ByteArray,
             uri: String,
             sizeBound: LongArray?,
+            authority: Array<JniAccountSpendAuthority>,
             networkId: Int,
         ): ByteArray
 
@@ -1072,6 +1098,7 @@ class RustBackend private constructor(
         private external fun proposeOrchardToIronwoodMigration(
             dbDataPath: String,
             accountUuid: ByteArray,
+            authority: Array<JniAccountSpendAuthority>,
             networkId: Int,
         ): ByteArray
 
@@ -1084,6 +1111,7 @@ class RustBackend private constructor(
             value: Long,
             memo: ByteArray?,
             sizeBound: LongArray?,
+            authority: Array<JniAccountSpendAuthority>,
             networkId: Int,
         ): ByteArray
 
@@ -1095,6 +1123,7 @@ class RustBackend private constructor(
             shieldingThreshold: Long,
             memo: ByteArray?,
             transparentReceiver: String?,
+            authority: Array<JniAccountSpendAuthority>,
             networkId: Int,
         ): ByteArray?
 
@@ -1106,6 +1135,7 @@ class RustBackend private constructor(
             to: String,
             memo: ByteArray?,
             sizeBound: LongArray?,
+            authority: Array<JniAccountSpendAuthority>,
             networkId: Int,
         ): ByteArray
 
@@ -1119,6 +1149,7 @@ class RustBackend private constructor(
             outputParamsPath: String,
             discardOvk: Boolean,
             sizeBound: LongArray?,
+            authority: Array<JniAccountSpendAuthority>,
             networkId: Int
         ): Array<ByteArray>
 
@@ -1136,6 +1167,7 @@ class RustBackend private constructor(
             accountUuid: ByteArray,
             proposal: ByteArray,
             sizeBound: LongArray?,
+            authority: Array<JniAccountSpendAuthority>,
             networkId: Int,
         ): ByteArray
 

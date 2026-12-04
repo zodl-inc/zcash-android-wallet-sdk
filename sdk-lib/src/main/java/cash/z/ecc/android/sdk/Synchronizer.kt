@@ -53,6 +53,8 @@ import cash.z.ecc.android.sdk.model.RawTransaction
 import cash.z.ecc.android.sdk.model.RecipientAddress
 import cash.z.ecc.android.sdk.model.SdkFlags
 import cash.z.ecc.android.sdk.model.SingleUseTransparentAddress
+import cash.z.ecc.android.sdk.model.SpendAuthority
+import cash.z.ecc.android.sdk.model.SpendAuthorityProvider
 import cash.z.ecc.android.sdk.model.SubmitRejection
 import cash.z.ecc.android.sdk.model.TransactionId
 import cash.z.ecc.android.sdk.model.TransactionOutput
@@ -943,6 +945,7 @@ interface Synchronizer {
 
     /**
      * Returns the balance that the wallet knows about. This should be called after [refreshUtxos].
+     * Includes watch-only funds; the returned amount does not establish signing capability.
      */
     suspend fun getTransparentBalance(tAddr: String): Zatoshi
 
@@ -1489,7 +1492,8 @@ interface Synchronizer {
             zcashNetwork: ZcashNetwork,
             isTorEnabled: Boolean,
             isExchangeRateEnabled: Boolean,
-            ohttpClientTraceIdPrefix: String? = null
+            ohttpClientTraceIdPrefix: String? = null,
+            spendAuthorityProvider: SpendAuthorityProvider = SpendAuthorityProvider { SpendAuthority.NONE }
         ): CloseableSynchronizer =
             new(
                 alias = alias,
@@ -1502,6 +1506,7 @@ interface Synchronizer {
                 isTorEnabled = isTorEnabled,
                 isExchangeRateEnabled = isExchangeRateEnabled,
                 ohttpClientTraceIdPrefix = ohttpClientTraceIdPrefix,
+                spendAuthorityProvider = spendAuthorityProvider,
                 isBirthdayExact = false
             )
 
@@ -1542,7 +1547,8 @@ interface Synchronizer {
             isBirthdayExact: Boolean,
             onCriticalErrorHandler: ((Throwable?) -> Boolean)? = null,
             isSetupDisconnectionTolerated: Boolean = false,
-            onBirthdayResolved: ((isExact: Boolean) -> Unit)? = null
+            onBirthdayResolved: ((isExact: Boolean) -> Unit)? = null,
+            spendAuthorityProvider: SpendAuthorityProvider = SpendAuthorityProvider { SpendAuthority.NONE }
         ): CloseableSynchronizer {
             val applicationContext = context.applicationContext
             // Populates Twig's process/tag columns — without this every SDK log line renders a
@@ -1586,7 +1592,8 @@ interface Synchronizer {
                                     zcashNetwork,
                                     alias,
                                     saplingParamTool,
-                                    coordinator
+                                    coordinator,
+                                    spendAuthorityProvider
                                 )
                             saplingParamTool to backend
                         }
@@ -1805,7 +1812,8 @@ interface Synchronizer {
             walletInitMode: WalletInitMode,
             zcashNetwork: ZcashNetwork,
             isTorEnabled: Boolean,
-            isExchangeRateEnabled: Boolean
+            isExchangeRateEnabled: Boolean,
+            spendAuthorityProvider: SpendAuthorityProvider = SpendAuthorityProvider { SpendAuthority.NONE }
         ): CloseableSynchronizer =
             runBlocking {
                 new(
@@ -1817,7 +1825,8 @@ interface Synchronizer {
                     walletInitMode = walletInitMode,
                     zcashNetwork = zcashNetwork,
                     isTorEnabled = isTorEnabled,
-                    isExchangeRateEnabled = isExchangeRateEnabled
+                    isExchangeRateEnabled = isExchangeRateEnabled,
+                    spendAuthorityProvider = spendAuthorityProvider
                 )
             }
 

@@ -10,16 +10,20 @@ import cash.z.ecc.android.sdk.internal.requireNotMainWalletAlias
 import cash.z.ecc.android.sdk.model.Account
 import cash.z.ecc.android.sdk.model.AccountBalance
 import cash.z.ecc.android.sdk.model.AccountCreateSetup
+import cash.z.ecc.android.sdk.model.AccountSpendAuthority
 import cash.z.ecc.android.sdk.model.BlockHeight
 import cash.z.ecc.android.sdk.model.CreatedTransaction
 import cash.z.ecc.android.sdk.model.FirstClassByteArray
 import cash.z.ecc.android.sdk.model.GiftCard
 import cash.z.ecc.android.sdk.model.MemoContent
+import cash.z.ecc.android.sdk.model.MutableSpendAuthorityProvider
 import cash.z.ecc.android.sdk.model.OvkPolicy
 import cash.z.ecc.android.sdk.model.Proposal
 import cash.z.ecc.android.sdk.model.RawTransaction
 import cash.z.ecc.android.sdk.model.RecipientAddress
+import cash.z.ecc.android.sdk.model.SpendAuthority
 import cash.z.ecc.android.sdk.model.TransactionId
+import cash.z.ecc.android.sdk.model.TransactionPool
 import cash.z.ecc.android.sdk.model.TransactionSubmitResult
 import cash.z.ecc.android.sdk.model.UnifiedSpendingKey
 import cash.z.ecc.android.sdk.model.Zatoshi
@@ -235,8 +239,8 @@ class GiftCardRedeemer private constructor(
          */
         val spendable: Zatoshi,
         /**
-         * What the card holds but cannot spend yet: funds received less than 10 blocks ago
-         * (about 12 minutes) under the default confirmations policy.
+         * What the card holds but cannot spend yet: funds awaiting confirmations, witnesses,
+         * or a balance refresh under the card's signing-capability declaration.
          */
         val pending: Zatoshi
     )
@@ -916,6 +920,7 @@ class GiftCardRedeemer private constructor(
                 }
             }
         this.isBirthdayExact = opened.startsAtBirthday
+        cardAuthority = opened.spendAuthorityProvider
         isDisconnectedUntilFirstPass = opened.isDisconnectedUntilFirstPass
         processorErrors.update { it.copy(isReported = false) }
         if (opened.isDisconnectedUntilFirstPass) {
@@ -965,6 +970,10 @@ class GiftCardRedeemer private constructor(
     ): SyncedWallet =
         withTimeoutOrNull(timeout) {
             val account = awaitAccount(synchronizer)
+            // The redeemer owns the card's software signing seed; authorize only this disposable account.
+            cardAuthority?.update(
+                SpendAuthority(mapOf(account.accountUuid to AccountSpendAuthority(TransactionPool.entries.toSet())))
+            )
             SyncedWallet(account, awaitSyncedBalance(synchronizer, account, disconnectedTimeout).toGiftCardBalance())
         } ?: throw GiftCardException.SyncFailed(criticalError.value?.cause ?: synchronizer.setupError.value)
 
@@ -983,6 +992,8 @@ class GiftCardRedeemer private constructor(
                 synchronizer.setupError.filterNotNull().map { throw GiftCardException.SyncFailed(it) }
             ).first()
         }
+
+    private var cardAuthority: MutableSpendAuthorityProvider? = null
 
     /**
      * Waits until the card wallet is synced and returns its balance. Fails fast on a critical
@@ -1352,9 +1363,11 @@ internal interface GiftCardWallets {
             onCriticalError: (Throwable?) -> Boolean
         ): OpenedCardWallet {
             var startsAtBirthday = false
+            val authority = MutableSpendAuthorityProvider()
             val synchronizer =
                 Synchronizer.new(
                     alias = alias,
+                    spendAuthorityProvider = authority,
                     birthday = birthday,
                     context = context,
                     lightWalletEndpoint = lightWalletEndpoint,
@@ -1368,7 +1381,7 @@ internal interface GiftCardWallets {
                     isSetupDisconnectionTolerated = true,
                     onBirthdayResolved = { startsAtBirthday = it }
                 )
-            return OpenedCardWallet(synchronizer, startsAtBirthday)
+            return OpenedCardWallet(synchronizer, startsAtBirthday, spendAuthorityProvider = authority)
         }
 
         override suspend fun feeEstimateRecipient(
@@ -1420,7 +1433,8 @@ internal suspend fun eraseSdkCardWallet(
 internal class OpenedCardWallet(
     val synchronizer: CloseableSynchronizer,
     val startsAtBirthday: Boolean,
-    val isDisconnectedUntilFirstPass: Boolean = false
+    val isDisconnectedUntilFirstPass: Boolean = false,
+    val spendAuthorityProvider: MutableSpendAuthorityProvider? = null
 )
 
 /**
@@ -1441,8 +1455,8 @@ internal suspend fun feeEstimateAddress(
 internal fun AccountBalance.toGiftCardBalance(): GiftCardRedeemer.Balance {
     val pools = listOf(sapling, orchard, ironwood)
     val spendable = pools.fold(Zatoshi(0)) { sum, pool -> sum + pool.available }
-    val pending = pools.fold(Zatoshi(0)) { sum, pool -> sum + pool.pending }
-    return GiftCardRedeemer.Balance(total = spendable + pending, spendable = spendable, pending = pending)
+    val total = pools.fold(Zatoshi(0)) { sum, pool -> sum + pool.total }
+    return GiftCardRedeemer.Balance(total = total, spendable = spendable, pending = total - spendable)
 }
 
 /**

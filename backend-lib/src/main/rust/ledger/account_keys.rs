@@ -10,9 +10,9 @@
 
 use orchard::keys::Scope;
 use pczt_ledger::pairing::{DEVICE_UNIFIED_REVISION, DeviceIdentity};
-use transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
 use zcash_address::unified::{self, Encoding};
 use zcash_client_backend::keys::UnifiedFullViewingKey;
+use zcash_keys::keys::transparent::{NonHardenedChildIndex, TransparentKeyScope};
 use zcash_protocol::consensus::Parameters;
 
 use super::error::LedgerError;

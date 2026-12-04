@@ -1,5 +1,6 @@
 @file:Suppress(
     "CyclomaticComplexMethod",
+    "DEPRECATION",
     "LargeClass",
     "LongParameterList",
     "MaxLineLength",
@@ -71,6 +72,8 @@ import cash.z.ecc.android.sdk.model.RawTransaction
 import cash.z.ecc.android.sdk.model.RecipientAddress
 import cash.z.ecc.android.sdk.model.SdkFlags
 import cash.z.ecc.android.sdk.model.SingleUseTransparentAddress
+import cash.z.ecc.android.sdk.model.SpendAuthority
+import cash.z.ecc.android.sdk.model.SpendAuthorityProvider
 import cash.z.ecc.android.sdk.model.SubmitRejection
 import cash.z.ecc.android.sdk.model.TransactionId
 import cash.z.ecc.android.sdk.model.TransactionOutput
@@ -323,6 +326,7 @@ class SlipstreamSynchronizer internal constructor(
 
     /** The job running [runPrepare]; cancelled and joined as [close]'s first shutdown step. */
     private var prepareJob: Job? = null
+    private var authorityJob: Job? = null
 
     /** [close]'s shutdown job, once [close] has run; see [closeAndAwaitShutdown]. */
     @Volatile
@@ -573,6 +577,12 @@ class SlipstreamSynchronizer internal constructor(
                 }
             }
         val inputs = prepareInputs
+        authorityJob =
+            engine.observeAuthority(scope) {
+                if (dbReadyReached() && !engine.refreshBalances()) {
+                    inputs?.let { engine.seedBalances(it.dbWalletSummary) }
+                }
+            }
         if (inputs == null) {
             engine.startPolling()
         } else {
@@ -838,9 +848,7 @@ class SlipstreamSynchronizer internal constructor(
          * masking [toAccountBalances] applies and this raw summary does not: totals are identical,
          * only the spendable/pending split may shift at that tick.
          */
-        runCatchingCancellable { inputs.dbWalletSummary() }
-            .getOrNull()
-            ?.let { engine.walletBalances.value = it.accountBalances }
+        runCatchingCancellable { engine.seedBalances(inputs.dbWalletSummary) }
         return true
     }
 
@@ -2025,6 +2033,7 @@ class SlipstreamSynchronizer internal constructor(
                     }
 
                     step("prepare-cancel") { prepareJob?.cancelAndJoin() }
+                    step("authority-cancel") { authorityJob?.cancelAndJoin() }
                     step("stopPolling") { engine.stopPolling() }
                     step("stop") { engine.stop() }
                     step("free") { engine.free() }
@@ -2117,7 +2126,8 @@ class SlipstreamSynchronizer internal constructor(
             isTorEnabled: Boolean,
             isExchangeRateEnabled: Boolean,
             ohttpClientTraceIdPrefix: String? = null,
-            engineMemoryFraction: Float = FULL_ENGINE_MEMORY
+            engineMemoryFraction: Float = FULL_ENGINE_MEMORY,
+            spendAuthorityProvider: SpendAuthorityProvider = SpendAuthorityProvider { SpendAuthority.NONE }
         ): CloseableSynchronizer =
             new(
                 alias = alias,
@@ -2131,6 +2141,7 @@ class SlipstreamSynchronizer internal constructor(
                 isExchangeRateEnabled = isExchangeRateEnabled,
                 ohttpClientTraceIdPrefix = ohttpClientTraceIdPrefix,
                 engineMemoryFraction = engineMemoryFraction,
+                spendAuthorityProvider = spendAuthorityProvider,
                 birthdayResolved = null
             )
 
@@ -2161,7 +2172,8 @@ class SlipstreamSynchronizer internal constructor(
             isExchangeRateEnabled: Boolean,
             ohttpClientTraceIdPrefix: String?,
             engineMemoryFraction: Float,
-            birthdayResolved: CompletableDeferred<Boolean>?
+            birthdayResolved: CompletableDeferred<Boolean>?,
+            spendAuthorityProvider: SpendAuthorityProvider = SpendAuthorityProvider { SpendAuthority.NONE }
         ): CloseableSynchronizer {
             validateAlias(alias)
             require(engineMemoryFraction > 0f && engineMemoryFraction <= 1f) {
@@ -2185,6 +2197,7 @@ class SlipstreamSynchronizer internal constructor(
                         isExchangeRateEnabled = isExchangeRateEnabled,
                         engineMemoryFraction = engineMemoryFraction,
                         birthdayResolved = birthdayResolved,
+                        spendAuthorityProvider = spendAuthorityProvider,
                         key = key
                     )
                 }
@@ -2243,7 +2256,8 @@ class SlipstreamSynchronizer internal constructor(
             ohttpClientTraceIdPrefix: String?,
             engineMemoryFraction: Float,
             birthdayResolved: CompletableDeferred<Boolean>?,
-            key: SlipstreamKey
+            key: SlipstreamKey,
+            spendAuthorityProvider: SpendAuthorityProvider
         ): SlipstreamSynchronizer {
             SlipstreamNative.ensureLoaded(logLevel = "info")
             val sdkFlags =
@@ -2311,7 +2325,7 @@ class SlipstreamSynchronizer internal constructor(
                     saplingOutputFile = File(saplingParamsDir, "sapling-output.params"),
                     zcashNetworkId = zcashNetwork.id
                 )
-            val typesafeBackend = TypesafeBackendImpl(backend)
+            val typesafeBackend = TypesafeBackendImpl(backend, spendAuthorityProvider)
 
             // Set the default OHTTP client trace prefix before engine operations so direct OHTTP
             // connections (Tor OFF) can emit X-Client-Trace-Id without requiring TorClient creation.
@@ -2325,7 +2339,8 @@ class SlipstreamSynchronizer internal constructor(
                     lightWalletEndpoint,
                     zcashNetwork.id,
                     engineTorDir,
-                    CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                    CoroutineScope(SupervisorJob() + Dispatchers.Default),
+                    authorityProvider = spendAuthorityProvider
                 )
 
             val totalMemoryBytes = engineMemoryBytes(applicationContext, engineMemoryFraction)
@@ -2397,7 +2412,8 @@ class SlipstreamSynchronizer internal constructor(
                         SaplingParams.ensureDownloaded(saplingParamsDir, saplingParamsTorHttpClientProvider)
                     },
                     readRawTransaction = transactionReader::readRawTransaction,
-                    migrationMarks = migrationMarks
+                    migrationMarks = migrationMarks,
+                    authorityProvider = spendAuthorityProvider
                 )
 
             val submitPlanPreferences =

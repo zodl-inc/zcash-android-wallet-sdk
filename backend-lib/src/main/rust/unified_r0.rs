@@ -236,7 +236,7 @@ fn an_unknown_item_keeps_its_place_at_revision_0() {
 /// at revision 2.
 #[test]
 fn transparent_only_uivk_encodes_at_revision_2() {
-    use transparent::keys::IncomingViewingKey as _;
+    use zcash_keys::keys::transparent::IncomingViewingKey as _;
 
     let usk =
         UnifiedSpendingKey::from_seed(&MAIN_NETWORK, &[7u8; 32], zip32::AccountId::ZERO).unwrap();

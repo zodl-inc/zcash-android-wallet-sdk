@@ -18,6 +18,7 @@ use incrementalmerkletree::Position;
 use orchard::keys::{FullViewingKey, Scope};
 use orchard::note::Note as OrchardNote;
 use zcash_client_backend::data_api::MaxSpendMode;
+use zcash_client_backend::data_api::spend_authority::SpendAuthority;
 use zcash_client_backend::data_api::wallet::TargetHeight;
 use zcash_client_backend::data_api::wallet::input_selection::{LockFilter, LockedInputPolicy};
 use zcash_client_backend::data_api::wallet::{ConfirmationsPolicy, propose_send_max_transfer};
@@ -94,6 +95,7 @@ pub struct Backend<'a, W> {
     /// through one `Backend` instance must see the same set — a fresh `Backend` (one per JNI call)
     /// observes wallet changes by construction, not by invalidating this cache.
     spendable: std::cell::RefCell<Option<Vec<SpendableNote>>>,
+    authority: SpendAuthority<AccountUuid>,
 }
 
 impl<'a, W> Backend<'a, W>
@@ -128,7 +130,14 @@ where
             is_keystone,
             store,
             spendable: std::cell::RefCell::new(None),
+            authority: SpendAuthority::none(),
         })
+    }
+
+    /// Binds this operation to the caller's immutable capability snapshot.
+    pub fn with_authority(mut self, authority: &SpendAuthority<AccountUuid>) -> Self {
+        self.authority = authority.clone();
+        self
     }
 
     /// Whether this account is signed via Keystone (see the `is_keystone` field's doc) — the
@@ -172,6 +181,11 @@ where
     /// `spendable` field's doc comment. Every subsequent call within the same instance is served
     /// from the cache instead of re-running `select_unspent_notes`.
     fn spendable_orchard(&self) -> Result<std::cell::Ref<'_, [SpendableNote]>, EngineError> {
+        crate::spend_authority::require_pool(
+            &self.authority,
+            self.account,
+            zcash_protocol::PoolType::Shielded(ShieldedPool::Orchard),
+        )?;
         if self.spendable.borrow().is_none() {
             let target = self.selection_target()?;
             // Exclude notes locked by another in-flight proposal (e.g. a concurrent foreground
@@ -385,6 +399,7 @@ pub fn propose_immediate_send_max<DbT, P>(
     params: &P,
     wallet: &mut DbT,
     account: <DbT as InputSource>::AccountId,
+    authority: &SpendAuthority<<DbT as InputSource>::AccountId>,
 ) -> anyhow::Result<Proposal<StandardFeeRule, <DbT as InputSource>::NoteRef>>
 where
     DbT: WalletWrite
@@ -418,6 +433,7 @@ where
         ConfirmationsPolicy::default(),
         &LockedInputPolicy::Exclude,
         None, // no note locking for the immediate sweep itself
+        authority,
     )
     .map_err(|e| anyhow::anyhow!("Error proposing immediate send-max: {:?}", e))
 }

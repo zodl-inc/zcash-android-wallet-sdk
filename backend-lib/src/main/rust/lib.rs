@@ -36,7 +36,6 @@ use pczt::{
 use transparent::{
     address::{Script, TransparentAddress},
     bundle::{OutPoint, TxOut},
-    keys::TransparentKeyScope,
 };
 use zcash_address::{
     ToAddress, ZcashAddress,
@@ -45,18 +44,19 @@ use zcash_address::{
 use zcash_client_backend::{
     address::{Address, UnifiedAddress},
     data_api::{
-        Account, AccountBalance, AccountBirthday, AccountPurpose, AccountSource, BirthdayError,
-        CoinbaseFilter, InputSource, OutputStatusFilter, SeedRelevance, TransactionDataRequest,
-        TransactionStatus, TransactionStatusFilter, TransparentKeyOrigin, WalletCommitmentTrees,
-        WalletRead, WalletSummary, WalletWrite, Zip32Derivation,
+        Account, AccountBalance, AccountBirthday, AccountSource, BirthdayError, CoinbaseFilter,
+        InputSource, OutputStatusFilter, SeedRelevance, TransactionDataRequest, TransactionStatus,
+        TransactionStatusFilter, TransparentKeyOrigin, WalletCommitmentTrees, WalletRead,
+        WalletSummary, WalletWrite, Zip32Derivation,
         anchor_retention::AnchorRetentionInterval,
         chain::{CommitmentTreeRoot, ScanSummary, scan_cached_blocks},
         error::Error as DataApiError,
         scanning::{ScanPriority, ScanRange},
+        spend_authority::SpendAuthority,
         wallet::{
             self, SignerView, create_pczt_from_proposal, create_proposed_transactions,
             decrypt_and_store_transaction, extract_and_store_transaction_from_pczt,
-            input_selection::{GreedyInputSelector, LockFilter, SpendPolicy},
+            input_selection::{GreedyInputSelector, SpendPolicy},
             propose_shielding, propose_transfer, redact_pczt_for_signer,
         },
     },
@@ -82,6 +82,7 @@ use zcash_client_sqlite::{
     util::SystemClock,
     wallet::init::{WalletMigrationError, init_wallet_db},
 };
+use zcash_keys::keys::transparent::TransparentKeyScope;
 use zcash_primitives::{
     block::BlockHash,
     merkle_tree::HashSer,
@@ -139,6 +140,7 @@ mod proving;
 mod send_max;
 mod signer_budget;
 mod size_bound;
+mod spend_authority;
 mod tor;
 mod tor_http;
 #[cfg(test)]
@@ -935,10 +937,9 @@ fn map_import_account_error(e: SqliteClientError) -> anyhow::Error {
 ///   "recover until" height. The wallet is considered to be in "recovery mode" until there
 ///   exist no unscanned ranges between the wallet's birthday height and the provided
 ///   `recover_until` height, exclusive.
-/// - `purpose`: 0 (Spending) if data required for spending should be tracked by the wallet,
-///   or 1 (ViewOnly) if the account will never be used to spend funds.
-/// - `seed_fingerprint_bytes`: the [seed fingerprint]. Only used if `purpose` is 0 (Spending).
-/// - `hd_account_index_raw`: the ZIP 32 account index. Only used if `purpose` is 0 (Spending).
+/// - `purpose`: Ignored legacy metadata; spend authority is supplied per operation.
+/// - `seed_fingerprint_bytes`: The optional [seed fingerprint], paired with an account index.
+/// - `hd_account_index_raw`: The ZIP 32 account index, or -1 when derivation is unknown.
 ///
 /// [seed fingerprint]: https://zips.z.cash/zip-0032#seed-fingerprints
 ///
@@ -956,7 +957,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_importAcc
     ufvk_str: JString<'local>,
     treestate: JByteArray<'local>,
     recover_until: jlong,
-    purpose: jint,
+    _purpose: jint,
     seed_fingerprint_bytes: JByteArray<'local>,
     hd_account_index_raw: jlong,
 ) -> jobject {
@@ -984,33 +985,34 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_importAcc
         let account_name = java_string_to_rust(env, &account_name)?;
         let key_source = java_nullable_string_to_rust(env, &key_source)?;
 
-        let purpose = match purpose {
-            0 => {
-                let seed_fingerprint =
-                    utils::java_nullable_bytes_to_rust(env, &seed_fingerprint_bytes)?
-                        .and_then(|b| b.as_slice().try_into().ok())
-                        .map(SeedFingerprint::from_bytes);
-
-                let hd_account_index = zip32_account_index_from_jlong(hd_account_index_raw).ok();
-
-                let derivation = seed_fingerprint
-                    .zip(hd_account_index)
-                    .map(|(seed_fp, idx)| Zip32Derivation::new(seed_fp, idx));
-
-                Ok(AccountPurpose::Spending { derivation })
-            }
-            1 => Ok(AccountPurpose::ViewOnly),
-            _ => Err(anyhow!(
-                "Account purpose must be either 0 (Spending) or 1 (ViewOnly)"
+        let fingerprint = utils::java_nullable_bytes_to_rust(env, &seed_fingerprint_bytes)?
+            .map(|bytes| {
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map(SeedFingerprint::from_bytes)
+                    .map_err(|_| anyhow!("Invalid seed fingerprint length"))
+            })
+            .transpose()?;
+        let derivation = match (fingerprint, hd_account_index_raw) {
+            (None, -1) => None,
+            (Some(fingerprint), index) if index >= 0 => Some(Zip32Derivation::new(
+                fingerprint,
+                zip32_account_index_from_jlong(index)?,
             )),
-        }?;
+            _ => {
+                return Err(anyhow!(
+                    "Seed fingerprint and account index must be supplied together"
+                ));
+            }
+        };
 
         let account = db_data
             .import_account_ufvk(
                 &account_name,
                 &ufvk,
                 &birthday,
-                purpose,
+                derivation,
                 key_source.as_ref().map(|s| s.as_ref()),
             )
             .map_err(map_import_account_error)?;
@@ -1547,6 +1549,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_getTotalT
     _: JClass<'local>,
     db_data: JString<'local>,
     address: JString<'local>,
+    authority: JObjectArray<'local>,
     network_id: jint,
 ) -> jlong {
     let res = catch_unwind(&mut env, |env| {
@@ -1555,6 +1558,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_getTotalT
         let db_data = wallet_db(system_rng(), env, network, db_data)?;
         let addr = utils::java_string_to_rust(env, &address)?;
         let taddr = TransparentAddress::decode(&network, &addr)?;
+        let authority = spend_authority::from_jni(env, &authority)?;
 
         let min_confirmations = NonZeroU32::MIN;
 
@@ -1563,21 +1567,19 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_getTotalT
             .map_err(|e| anyhow!("Error while fetching target height: {}", e))?
             .context("Target height not available; scan required.")?;
 
-        let amount = db_data
-            .get_spendable_transparent_outputs(
-                &taddr,
-                target,
-                wallet::ConfirmationsPolicy::MIN,
-                CoinbaseFilter::AllTransparentOutputs,
-                // Balance display, not a spend selection — show the true total regardless of any
-                // lock another in-flight proposal might hold, matching pre-locking behavior.
-                LockFilter::Unfiltered,
-            )
-            .map_err(|e| anyhow!("Error while fetching verified balance: {}", e))?
-            .iter()
-            .map(|utxo| utxo.txout().value())
-            .sum::<Option<Zatoshis>>()
-            .ok_or_else(|| anyhow!("Balance overflowed MAX_MONEY"))?;
+        let amount =
+            match db_data.find_account_for_address(&network, &Address::Transparent(taddr))? {
+                Some(account) => db_data
+                    .get_transparent_balances(
+                        account,
+                        target,
+                        wallet::ConfirmationsPolicy::MIN,
+                        &authority,
+                    )?
+                    .get(&taddr)
+                    .map_or(Zatoshis::ZERO, |(_, balance)| balance.total()),
+                None => Zatoshis::ZERO,
+            };
 
         Ok(ZatBalance::from(amount).into())
     });
@@ -2048,11 +2050,101 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_getChainT
 }
 
 const JNI_ACCOUNT_BALANCE: &str = "cash/z/ecc/android/sdk/internal/model/JniAccountBalance";
+const JNI_POOL_BALANCE: &str = "cash/z/ecc/android/sdk/internal/model/JniPoolBalance";
+const JNI_SCRIPT_BALANCE: &str = "cash/z/ecc/android/sdk/internal/model/JniScriptBalance";
+
+fn balance_component(value: Zatoshis) -> jlong {
+    i64::from(ZatBalance::from(value))
+}
+
+fn encode_pool_balance<'a>(
+    env: &mut JNIEnv<'a>,
+    balance: &zcash_client_backend::data_api::Balance,
+) -> jni::errors::Result<JObject<'a>> {
+    env.new_object(
+        JNI_POOL_BALANCE,
+        "(JJJJJ)V",
+        &[
+            JValue::Long(balance_component(balance.spendable_value())),
+            JValue::Long(balance_component(balance.change_pending_confirmation())),
+            JValue::Long(balance_component(balance.value_pending_spendability())),
+            JValue::Long(balance_component(balance.locked_value())),
+            JValue::Long(balance_component(balance.watch_only_value())),
+        ],
+    )
+}
+
+fn transparent_total(balance: &AccountBalance) -> Zatoshis {
+    // The account invariant bounds the sum of all pools and scripts by MAX_MONEY.
+    balance
+        .script_balances()
+        .values()
+        .fold(balance.unshielded_balance().total(), |total, script| {
+            (total + script.total()).expect("Account balance cannot exceed MAX_MONEY")
+        })
+}
+
+#[cfg(test)]
+mod authority_balance_tests {
+    use super::*;
+
+    #[test]
+    fn transparent_aggregate_includes_each_script_once_with_watch_only_and_locked_value() {
+        let mut balance = AccountBalance::ZERO;
+        balance
+            .with_unshielded_regular_balance_mut(|pool| {
+                pool.add_spendable_value(Zatoshis::const_from_u64(2))?;
+                pool.add_locked_value(Zatoshis::const_from_u64(1))?;
+                pool.add_watch_only_value(Zatoshis::const_from_u64(7))
+            })
+            .unwrap();
+        balance
+            .with_script_balance_mut(TransparentAddress::ScriptHash([1; 20]), |pool| {
+                pool.add_spendable_value(Zatoshis::const_from_u64(3))?;
+                pool.add_locked_value(Zatoshis::const_from_u64(2))?;
+                pool.add_watch_only_value(Zatoshis::const_from_u64(15))
+            })
+            .unwrap();
+        assert_eq!(
+            balance.unshielded_balance().total(),
+            Zatoshis::const_from_u64(10)
+        );
+        assert_eq!(
+            balance.script_balances().values().next().unwrap().total(),
+            Zatoshis::const_from_u64(20)
+        );
+        assert_eq!(transparent_total(&balance), Zatoshis::const_from_u64(30));
+    }
+}
+
+fn encode_script_balances<'a>(
+    env: &mut JNIEnv<'a>,
+    balance: &AccountBalance,
+    network: &Network,
+) -> jni::errors::Result<JObjectArray<'a>> {
+    let script_count = i32::try_from(balance.script_balances().len())
+        .map_err(|_| jni::errors::Error::WrongJValueType("jsize", "usize"))?;
+    let scripts = env.new_object_array(script_count, JNI_SCRIPT_BALANCE, JObject::null())?;
+    for (index, (address, balance)) in balance.script_balances().iter().enumerate() {
+        env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+            let address = env.new_string(address.encode(network))?;
+            let balance = encode_pool_balance(env, balance)?;
+            let script = env.new_object(
+                JNI_SCRIPT_BALANCE,
+                "(Ljava/lang/String;Lcash/z/ecc/android/sdk/internal/model/JniPoolBalance;)V",
+                &[JValue::Object(&address), JValue::Object(&balance)],
+            )?;
+            env.set_object_array_element(&scripts, index as i32, script)
+        })?;
+    }
+    Ok(scripts)
+}
 
 fn encode_account_balance<'a>(
     env: &mut JNIEnv<'a>,
     account_uuid: &AccountUuid,
     balance: &AccountBalance,
+    network: &Network,
 ) -> jni::errors::Result<JObject<'a>> {
     let sapling_verified_balance = ZatBalance::from(balance.sapling_balance().spendable_value());
     let sapling_change_pending =
@@ -2080,11 +2172,13 @@ fn encode_account_balance<'a>(
         ZatBalance::from(balance.ironwood_balance().value_pending_spendability());
     let ironwood_locked = ZatBalance::from(balance.ironwood_balance().locked_value());
 
-    let unshielded = ZatBalance::from(balance.unshielded_balance().total());
+    let unshielded = ZatBalance::from(transparent_total(balance));
+    let unshielded_pool = encode_pool_balance(env, &balance.unshielded_balance())?;
+    let scripts = encode_script_balances(env, balance, network)?;
 
     env.new_object(
         JNI_ACCOUNT_BALANCE,
-        "([BJJJJJJJJJJJJJ)V",
+        "([BJJJJJJJJJJJJJJJJLcash/z/ecc/android/sdk/internal/model/JniPoolBalance;[Lcash/z/ecc/android/sdk/internal/model/JniScriptBalance;)V",
         &[
             (&env.byte_array_from_slice(account_uuid.expose_uuid().as_bytes())?).into(),
             JValue::Long(sapling_verified_balance.into()),
@@ -2100,6 +2194,11 @@ fn encode_account_balance<'a>(
             JValue::Long(ironwood_value_pending.into()),
             JValue::Long(ironwood_locked.into()),
             JValue::Long(unshielded.into()),
+            JValue::Long(balance_component(balance.sapling_balance().watch_only_value())),
+            JValue::Long(balance_component(balance.orchard_balance().watch_only_value())),
+            JValue::Long(balance_component(balance.ironwood_balance().watch_only_value())),
+            JValue::Object(&unshielded_pool),
+            JValue::Object(&scripts),
         ],
     )
 }
@@ -2113,6 +2212,7 @@ fn encode_account_balance<'a>(
 fn encode_wallet_summary<'a>(
     env: &mut JNIEnv<'a>,
     summary: WalletSummary<AccountUuid>,
+    network: &Network,
 ) -> anyhow::Result<JObject<'a>> {
     let account_balances = summary.account_balances().iter().collect::<Vec<_>>();
 
@@ -2120,7 +2220,7 @@ fn encode_wallet_summary<'a>(
         env,
         account_balances,
         JNI_ACCOUNT_BALANCE,
-        |env, (account_uuid, balance)| encode_account_balance(env, account_uuid, balance),
+        |env, (account_uuid, balance)| encode_account_balance(env, account_uuid, balance, network),
     )?;
 
     let (recovery_progress_numerator, recovery_progress_denominator) =
@@ -2167,18 +2267,20 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_getWallet
     mut env: JNIEnv<'local>,
     _: JClass<'local>,
     db_data: JString<'local>,
+    authority: JObjectArray<'local>,
     network_id: jint,
 ) -> jobject {
     let res = catch_unwind(&mut env, |env| {
         let _span = tracing::info_span!("RustBackend.getWalletSummary").entered();
+        let authority = spend_authority::from_jni(env, &authority)?;
         let network = parse_network(network_id)?;
         let db_data = wallet_db(system_rng(), env, network, db_data)?;
 
         match db_data
-            .get_wallet_summary(wallet::ConfirmationsPolicy::default())
+            .get_wallet_summary(wallet::ConfirmationsPolicy::default(), &authority)
             .map_err(|e| anyhow!("Error while fetching scan progress: {}", e))?
         {
-            Some(summary) => Ok(encode_wallet_summary(env, summary)?.into_raw()),
+            Some(summary) => Ok(encode_wallet_summary(env, summary, &network)?.into_raw()),
             None => Ok(ptr::null_mut()),
         }
     });
@@ -2196,6 +2298,7 @@ fn encode_scan_range<'a>(
         ScanPriority::OpenAdjacent => 30,
         ScanPriority::FoundNote => 40,
         ScanPriority::ChainTip => 50,
+        ScanPriority::Anchor => 55,
         ScanPriority::Verify => 60,
     };
     env.new_object(
@@ -2699,6 +2802,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeTr
     account_uuid: JByteArray<'local>,
     payment_uri: JString<'local>,
     size_bound: JLongArray<'local>,
+    authority: JObjectArray<'local>,
     network_id: jint,
 ) -> jbyteArray {
     let res = catch_unwind(&mut env, |env| {
@@ -2708,6 +2812,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeTr
         let account_uuid = account_id_from_jni(env, account_uuid)?;
         let payment_uri = utils::java_string_to_rust(env, &payment_uri)?;
         let bound = size_bound_from_jni(env, &size_bound)?;
+        let authority = spend_authority::from_jni(env, &authority)?;
 
         let proposal = propose_transfer_from_uri_inner(
             &mut db_data,
@@ -2715,6 +2820,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeTr
             account_uuid,
             &payment_uri,
             &bound,
+            &authority,
         )
         .inspect_err(|e| throw_if_proposal_rejection(env, e))?;
 
@@ -2735,6 +2841,7 @@ pub(crate) fn propose_transfer_from_uri_inner<DbT, P>(
     account_uuid: AccountUuid,
     payment_uri: &str,
     bound: &TransactionSizeBound,
+    authority: &SpendAuthority<AccountUuid>,
 ) -> anyhow::Result<Proposal>
 where
     DbT: WalletRead<AccountId = AccountUuid>
@@ -2769,6 +2876,7 @@ where
         &SpendPolicy::default(),
         None,
         None,
+        authority,
     )
     .map_err(|e| rejection_error("Error creating transaction proposal", classify(e)))?;
     size_bound::check_within(&proposal, network, bound)
@@ -2791,6 +2899,7 @@ pub(crate) fn propose_transfer_inner<DbT, P>(
     value: Zatoshis,
     memo: Option<MemoBytes>,
     bound: &TransactionSizeBound,
+    authority: &SpendAuthority<AccountUuid>,
 ) -> anyhow::Result<Proposal>
 where
     DbT: WalletRead<AccountId = AccountUuid>
@@ -2826,6 +2935,7 @@ where
         &SpendPolicy::default(),
         None,
         None,
+        authority,
     )
     .map_err(|e| rejection_error("Error creating transaction proposal", classify(e)))?;
     size_bound::check_within(&proposal, network, bound)
@@ -2844,6 +2954,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeTr
     value: jlong,
     memo: JByteArray<'local>,
     size_bound: JLongArray<'local>,
+    authority: JObjectArray<'local>,
     network_id: jint,
 ) -> jbyteArray {
     let res = catch_unwind(&mut env, |env| {
@@ -2866,6 +2977,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeTr
             .map_err(|e| anyhow!("Invalid MemoBytes: {}", e))?;
 
         let bound = size_bound_from_jni(env, &size_bound)?;
+        let authority = spend_authority::from_jni(env, &authority)?;
 
         let proposal = propose_transfer_inner(
             &mut db_data,
@@ -2875,6 +2987,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeTr
             value,
             memo,
             &bound,
+            &authority,
         )
         .inspect_err(|e| throw_if_proposal_rejection(env, e))?;
 
@@ -2892,6 +3005,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeSh
     shielding_threshold: jlong,
     memo: JByteArray<'local>,
     transparent_receiver: JString<'local>,
+    authority: JObjectArray<'local>,
     network_id: jint,
 ) -> jbyteArray {
     let res = catch_unwind(&mut env, |env| {
@@ -2903,6 +3017,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeSh
             .map_err(|_| anyhow!("Invalid shielding threshold, out of range"))?;
         let transparent_receiver = utils::java_nullable_string_to_rust(env, &transparent_receiver)?;
         let memo = utils::java_nullable_bytes_to_rust(env, &memo)?;
+        let authority = spend_authority::from_jni(env, &authority)?;
 
         match propose_shielding_inner(
             &mut db_data,
@@ -2911,6 +3026,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeSh
             shielding_threshold,
             memo.as_deref(),
             transparent_receiver.as_deref(),
+            &authority,
         )
         .inspect_err(|e| throw_if_proposal_rejection(env, e))?
         {
@@ -2944,6 +3060,7 @@ pub(crate) fn propose_shielding_inner<DbT, P>(
     shielding_threshold: Zatoshis,
     memo: Option<&[u8]>,
     transparent_receiver: Option<&str>,
+    authority: &SpendAuthority<AccountUuid>,
 ) -> anyhow::Result<Option<Proposal>>
 where
     DbT: WalletRead<AccountId = AccountUuid>
@@ -2985,7 +3102,12 @@ where
         })
         .and_then(|target_height| {
             db_data
-                .get_transparent_balances(account_uuid, target_height, confirmations_policy)
+                .get_transparent_balances(
+                    account_uuid,
+                    target_height,
+                    confirmations_policy,
+                    authority,
+                )
                 .map_err(|e| {
                     anyhow!(
                         "Error while fetching transparent balances for {:?}: {}",
@@ -3048,6 +3170,7 @@ where
         confirmations_policy,
         CoinbaseFilter::AllTransparentOutputs,
         None,
+        authority,
     )
     .map_err(|e| rejection_error("Error while shielding transaction", classify(e)))?;
 
@@ -3214,6 +3337,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_createPro
     output_params: JString<'local>,
     discard_ovk: jboolean,
     size_bound: JLongArray<'local>,
+    authority: JObjectArray<'local>,
     network_id: jint,
 ) -> jobjectArray {
     let res = catch_unwind(&mut env, |env| {
@@ -3226,6 +3350,8 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_createPro
         let proposal = Proposal::decode(utils::java_bytes_to_rust(env, &proposal)?.as_slice())
             .map_err(|e| anyhow!("Invalid proposal: {}", e))?
             .try_into_standard_proposal(&network, &db_data)?;
+        let authority = spend_authority::from_jni(env, &authority)?;
+        spend_authority::require_proposal_for_usk(&proposal, &usk, &authority, &db_data)?;
         check_bound_before_creating(
             env,
             "Error while creating transactions",
@@ -3457,6 +3583,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeSe
     to: JString<'local>,
     memo: JByteArray<'local>,
     size_bound: JLongArray<'local>,
+    authority: JObjectArray<'local>,
     network_id: jint,
 ) -> jbyteArray {
     let res = catch_unwind(&mut env, |env| {
@@ -3477,7 +3604,8 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeSe
 
         let bound = size_bound_from_jni(env, &size_bound)?;
         let request = send_max::SendMaxRequest::spendable_to(to, memo).within(bound);
-        let proposal = send_max::propose(&mut db_data, &network, account_uuid, request)
+        let authority = spend_authority::from_jni(env, &authority)?;
+        let proposal = send_max::propose(&mut db_data, &network, account_uuid, request, &authority)
             .inspect_err(|e| throw_proposal_rejection(env, e))?;
 
         Ok(utils::rust_bytes_to_java(
@@ -3507,6 +3635,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_createPcz
     account_uuid: JByteArray<'local>,
     proposal: JByteArray<'local>,
     size_bound: JLongArray<'local>,
+    authority: JObjectArray<'local>,
     network_id: jint,
 ) -> jbyteArray {
     let res = catch_unwind(&mut env, |env| {
@@ -3519,6 +3648,8 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_createPcz
         let proposal = Proposal::decode(utils::java_bytes_to_rust(env, &proposal)?.as_slice())
             .map_err(|e| anyhow!("Invalid proposal: {}", e))?
             .try_into_standard_proposal(&network, &db_data)?;
+        let authority = spend_authority::from_jni(env, &authority)?;
+        spend_authority::require_proposal(&proposal, account_id, &authority, &db_data)?;
         check_bound_before_creating(
             env,
             "Error creating PCZT from single-step proposal",
@@ -5433,10 +5564,12 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeOr
     _: JClass<'local>,
     db_data: JString<'local>,
     account_uuid: JByteArray<'local>,
+    authority: JObjectArray<'local>,
     network_id: jint,
 ) -> jbyteArray {
     let res = catch_unwind(&mut env, |env| {
         let _span = tracing::info_span!("RustBackend.proposeOrchardToIronwoodMigration").entered();
+        let authority = spend_authority::from_jni(env, &authority)?;
         let network = parse_network(network_id)?;
         let mut db_data = wallet_db(system_rng(), env, network, db_data)?;
         let account_uuid = account_id_from_jni(env, account_uuid)?;
@@ -5445,6 +5578,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeOr
             &mut db_data,
             &network,
             account_uuid,
+            &authority,
         )?;
 
         Ok(utils::rust_bytes_to_java(
@@ -5740,7 +5874,7 @@ mod tests {
 
     fn view_only_source(key_source: Option<&str>) -> AccountSource {
         AccountSource::Imported {
-            purpose: AccountPurpose::ViewOnly,
+            derivation: None,
             key_source: key_source.map(str::to_owned),
         }
     }
@@ -5842,25 +5976,14 @@ mod tests {
     }
 
     /// A fixture wallet with one account tagged `key_source`, funded with a single `value_zat`
-    /// Orchard note whose witness is STABILIZED — spendable through the generic
+    /// Orchard note that is spendable through the generic
     /// `zcash_client_backend::data_api::wallet::propose_transfer` path under the default ZIP 315
     /// confirmations policy [`propose_transfer_inner`] proposes with.
-    ///
-    /// `zcash_client_sqlite`'s own `mark_stabilized_notes` only ever grants stabilization once the
-    /// max scanned height has advanced at least `PRUNING_DEPTH` (100) blocks past the note's
-    /// shard: "a note within the chain-tip shard can not be marked as witness_stabilized, because
-    /// the tip shard is by definition not complete or confirmed to the PRUNING_DEPTH" (that
-    /// function's own doc comment). This mirrors `zcash_client_sqlite`'s own test pattern for the
-    /// same requirement (`testing::pool::truncate_to_chain_state_commitment_tree_error`,
-    /// `extra_blocks = PRUNING_DEPTH + 10`): fund one block, then scan `PRUNING_DEPTH + 10`
-    /// further EMPTY blocks in the SAME `scan_cached_blocks` call so the funding note's shard
-    /// closes and prunes.
     fn stably_funded_fixture(
         key_source: Option<&str>,
         value_zat: u64,
     ) -> (ProposalTestWallet, AccountUuid) {
         use incrementalmerkletree::frontier::Frontier;
-        use orchard::tree::MerkleHashOrchard;
         use zcash_client_backend::data_api::{
             chain::ChainState,
             testing::{AddressType, InitialChainState, TestBuilder},
@@ -5869,10 +5992,7 @@ mod tests {
         use zcash_primitives::block::BlockHash;
         use zcash_protocol::consensus::{NetworkUpgrade, ZIP212_GRACE_PERIOD};
 
-        // `zcash_client_backend::data_api::ll::wallet::PRUNING_DEPTH` is crate-private; mirrored
-        // here exactly as `zcash_client_sqlite::testing::pool` mirrors it for the same reason.
-        const PRUNING_DEPTH: u32 = 100;
-        const EXTRA_BLOCKS: u32 = PRUNING_DEPTH + 10;
+        const EXTRA_BLOCKS: u32 = 110;
 
         // Past Canopy's ZIP 212 grace period and NU5, so Orchard notes can be received; the same
         // chain start `ledger::tests::ledger_wallet` uses.
@@ -5912,13 +6032,7 @@ mod tests {
             AccountBirthday::from_parts(chain_state.expect("the chain state was built"), None);
         let account = st
             .wallet_mut()
-            .import_account_ufvk(
-                "Fixture",
-                &ufvk,
-                &birthday,
-                AccountPurpose::Spending { derivation: None },
-                key_source,
-            )
+            .import_account_ufvk("Fixture", &ufvk, &birthday, None, key_source)
             .expect("the fixture UFVK imports");
         let account = Account::id(&account);
 
@@ -5932,42 +6046,27 @@ mod tests {
             st.generate_empty_block();
         }
 
-        // A real wallet fetches subtree roots for already-closed shards from its lightwalletd
-        // connection before it ever scans a block, so a note in shard 0 still finds
-        // `subtree_end_height` non-NULL once scanning catches up — `mark_stabilized_notes` never
-        // sets that column itself. This fixture never talks to a lightwalletd, so it fabricates
-        // the one root it needs: the hash is never verified against a real root, only stored,
-        // and `put_shard`'s insert-or-update leaves an already-scanned shard's real leaf data
-        // untouched, updating only `subtree_end_height`/`root_hash`.
-        let fabricated_root =
-            Option::<MerkleHashOrchard>::from(MerkleHashOrchard::from_bytes(&[0u8; 32]))
-                .expect("an all-zero value is a valid Orchard Merkle tree node");
-        st.wallet_mut()
-            .put_orchard_subtree_roots(
-                0,
-                &[CommitmentTreeRoot::from_parts(
-                    funding_height,
-                    fabricated_root,
-                )],
-            )
-            .expect("the fabricated subtree root must store");
-
         let summary = st.scan_cached_blocks(funding_height, 1 + EXTRA_BLOCKS as usize);
         assert_eq!(
             summary.received_orchard_note_count(),
             1,
             "the funding output must be detected as belonging to this wallet"
         );
-        let stabilized: bool = st
+        let balances = st
             .wallet()
-            .conn()
-            .query_row(
-                "SELECT witness_stabilized FROM orchard_received_notes",
-                [],
-                |row| row.get(0),
+            .get_wallet_summary(
+                wallet::ConfirmationsPolicy::default(),
+                &spend_authority::all_derived_pools(account),
             )
-            .expect("the funding note is stored");
-        assert!(stabilized, "the funding note's witness must be stabilized");
+            .expect("the funding balance can be queried")
+            .expect("the wallet has a chain tip");
+        assert_eq!(
+            balances.account_balances()[&account]
+                .orchard_balance()
+                .spendable_value(),
+            Zatoshis::const_from_u64(value_zat),
+            "the entire funding note must be spendable under the declared authority"
+        );
 
         (st, account)
     }
@@ -5996,6 +6095,7 @@ mod tests {
             value,
             None,
             &TransactionSizeBound::CONSENSUS,
+            &spend_authority::all_derived_pools(account),
         )
         .unwrap_or_else(|e| panic!("the transfer must propose: {e:#}"));
         first_step_change_output_count(&proposal)
@@ -6034,6 +6134,7 @@ mod tests {
             account,
             &uri,
             &TransactionSizeBound::CONSENSUS,
+            &spend_authority::all_derived_pools(account),
         )
         .unwrap_or_else(|e| panic!("the payment URI must propose: {e:#}"));
         first_step_change_output_count(&proposal)
@@ -6091,6 +6192,7 @@ mod tests {
             Zatoshis::const_from_u64(100_000),
             None,
             None,
+            &spend_authority::all_derived_pools(account),
         )
         .unwrap_or_else(|e| panic!("the shielding must propose: {e:#}"))
         .expect("the wallet holds transparent funds to shield");
@@ -6223,7 +6325,7 @@ mod tests {
             .build();
         let receiver_address = {
             let fvk = orchard::keys::FullViewingKey::from(
-                receiver.test_account().unwrap().usk().orchard(),
+                receiver.test_account().unwrap().usk().orchard().unwrap(),
             );
             Address::from(
                 UnifiedAddress::from_receivers(
@@ -6690,13 +6792,7 @@ mod tests {
         encoding: &str,
     ) -> Result<zcash_client_sqlite::wallet::Account, SqliteClientError> {
         let ufvk = decode_ufvk(&TestNetwork, encoding).expect("the test UFVK decodes");
-        db.import_account_ufvk(
-            "Overlap",
-            &ufvk,
-            &overlap_birthday(),
-            AccountPurpose::ViewOnly,
-            None,
-        )
+        db.import_account_ufvk("Overlap", &ufvk, &overlap_birthday(), None, None)
     }
 
     /// Imports `existing` into a fresh wallet, classifies `candidate` against it, then imports

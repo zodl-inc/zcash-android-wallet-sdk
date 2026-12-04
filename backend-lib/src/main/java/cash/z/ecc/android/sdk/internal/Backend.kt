@@ -4,6 +4,7 @@ package cash.z.ecc.android.sdk.internal
 
 import cash.z.ecc.android.sdk.internal.model.JniAccount
 import cash.z.ecc.android.sdk.internal.model.JniAccountKeyOverlap
+import cash.z.ecc.android.sdk.internal.model.JniAccountSpendAuthority
 import cash.z.ecc.android.sdk.internal.model.JniAccountUsk
 import cash.z.ecc.android.sdk.internal.model.JniBlockMeta
 import cash.z.ecc.android.sdk.internal.model.JniRewindResult
@@ -40,7 +41,8 @@ interface Backend {
         to: String,
         value: Long,
         memo: ByteArray? = null,
-        sizeBound: LongArray? = null
+        sizeBound: LongArray? = null,
+        authority: Array<JniAccountSpendAuthority> = emptyArray()
     ): ProposalUnsafe
 
     /**
@@ -50,7 +52,10 @@ interface Backend {
      * spendable, or as a common indicator of the operation failure
      */
     @Throws(RuntimeException::class)
-    suspend fun proposeOrchardToIronwoodMigration(accountUuid: ByteArray): ProposalUnsafe
+    suspend fun proposeOrchardToIronwoodMigration(
+        accountUuid: ByteArray,
+        authority: Array<JniAccountSpendAuthority> = emptyArray()
+    ): ProposalUnsafe
 
     /**
      * @throws RuntimeException as a common indicator of the operation failure
@@ -59,14 +64,16 @@ interface Backend {
     suspend fun proposeTransferFromUri(
         accountUuid: ByteArray,
         uri: String,
-        sizeBound: LongArray? = null
+        sizeBound: LongArray? = null,
+        authority: Array<JniAccountSpendAuthority> = emptyArray()
     ): ProposalUnsafe
 
     suspend fun proposeShielding(
         accountUuid: ByteArray,
         shieldingThreshold: Long,
         memo: ByteArray? = null,
-        transparentReceiver: String? = null
+        transparentReceiver: String? = null,
+        authority: Array<JniAccountSpendAuthority> = emptyArray()
     ): ProposalUnsafe?
 
     /**
@@ -81,7 +88,8 @@ interface Backend {
         accountUuid: ByteArray,
         to: String,
         memo: ByteArray? = null,
-        sizeBound: LongArray? = null
+        sizeBound: LongArray? = null,
+        authority: Array<JniAccountSpendAuthority> = emptyArray()
     ): ProposalUnsafe
 
     /**
@@ -97,7 +105,8 @@ interface Backend {
         proposal: ProposalUnsafe,
         unifiedSpendingKey: ByteArray,
         discardOvk: Boolean = false,
-        sizeBound: LongArray? = null
+        sizeBound: LongArray? = null,
+        authority: Array<JniAccountSpendAuthority> = emptyArray()
     ): List<ByteArray>
 
     /**
@@ -123,7 +132,8 @@ interface Backend {
     suspend fun createPcztFromProposal(
         accountUuid: ByteArray,
         proposal: ProposalUnsafe,
-        sizeBound: LongArray? = null
+        sizeBound: LongArray? = null,
+        authority: Array<JniAccountSpendAuthority> = emptyArray()
     ): ByteArray
 
     /**
@@ -400,7 +410,7 @@ interface Backend {
      * @throws RuntimeException as a common indicator of the operation failure
      */
     @Throws(RuntimeException::class)
-    suspend fun getWalletSummary(): JniWalletSummary?
+    suspend fun getWalletSummary(authority: Array<JniAccountSpendAuthority> = emptyArray()): JniWalletSummary?
 
     /**
      * @throws RuntimeException as a common indicator of the operation failure
@@ -463,7 +473,10 @@ interface Backend {
      */
     suspend fun rewindBlockMetadataToHeight(height: Long)
 
-    suspend fun getTotalTransparentBalance(address: String): Long
+    suspend fun getTotalTransparentBalance(
+        address: String,
+        authority: Array<JniAccountSpendAuthority> = emptyArray()
+    ): Long
 
     /**
      * @throws RuntimeException as a common indicator of the operation failure

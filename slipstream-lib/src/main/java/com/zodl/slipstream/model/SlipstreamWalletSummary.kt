@@ -1,6 +1,8 @@
 package com.zodl.slipstream.model
 
 import androidx.annotation.Keep
+import cash.z.ecc.android.sdk.internal.model.JniPoolBalance
+import cash.z.ecc.android.sdk.internal.model.JniScriptBalance
 
 /**
  * Balance of one value pool within one account. All values are zatoshi.
@@ -22,15 +24,17 @@ data class SlipstreamPoolBalance(
      * Deliberately excluded from [total], mirroring [cash.z.ecc.android.sdk.model.WalletBalance.locked]:
      * callers that need it folded into a displayed total add it explicitly.
      */
-    val lockedValue: Long
+    val lockedValue: Long,
+    /** Value not authorized by the declared capabilities; also holds the unclassified recovery net. */
+    val watchOnlyValue: Long = 0
 ) {
-    val total: Long get() = spendableValue + changePendingConfirmation + valuePendingSpendability
+    val total: Long get() = spendableValue + changePendingConfirmation + valuePendingSpendability + watchOnlyValue
 }
 
 /**
  * Per-account balances. The sum of all fields is the account's total balance. DURING RECOVERY
  * (snapshot.isRecovering) the engine deliberately collapses the per-pool breakdown: the whole
- * recovery-safe net is surfaced as orchard.spendableValue and every other component is zero -
+ * recovery-safe net is surfaced as orchard.watchOnlyValue and every other component is zero -
  * render the total, not the pools, in that phase.
  *
  * Constructed by the `slipstream-jni` crate's `ACCOUNT_BALANCE_CTOR`; field order is the JNI
@@ -47,7 +51,11 @@ data class SlipstreamAccountBalance(
     /** Unspent Ironwood (Orchard note-version V3) outputs; zero when the account holds none. */
     val ironwood: SlipstreamPoolBalance,
     /** All unspent transparent outputs regardless of confirmations (zero-conf shieldable). */
-    val unshielded: Long
+    val unshielded: Long,
+    /** Transparent funds excluding standalone scripts. */
+    val unshieldedPoolBalance: JniPoolBalance = JniPoolBalance(0, 0, 0, 0, 0),
+    /** Disjoint script balances; already included in [unshielded]. */
+    val scriptBalances: Array<JniScriptBalance> = emptyArray()
 )
 
 /**

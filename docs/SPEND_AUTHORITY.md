@@ -41,9 +41,13 @@ Each operation captures one snapshot; a running operation retains that snapshot,
 and subsequent operations see the replacement. Balance refreshes use the current
 snapshot. Both synchronizers observe mutable-provider updates and refresh balances
 even when scanning and polling are stopped. A result from an obsolete declaration
-cannot overwrite a newer balance publication. Closing the synchronizer cancels its
-observer. Custom mutable providers must implement `updates` and serialize their
-updates and snapshots on the provider's monitor. Rebuild voting delegation
+cannot overwrite a newer balance publication. The summary query uses exactly the
+snapshot checked for publication; it does not independently query the provider again.
+Closing the synchronizer cancels its observer. Custom mutable providers must implement
+`updates`, signaling on collection and after changes, and serialize updates and snapshots
+on the provider's monitor. The default empty notification flow is for static providers.
+Changing an externally backed snapshot-only provider affects subsequent reads, but
+does not automatically refresh a stopped wallet. Rebuild voting delegation
 pipelines after a capability change.
 
 ## Creating from saved proposals

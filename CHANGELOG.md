@@ -12,7 +12,8 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MutableSpendAuthorityProvider` declare signing capabilities without passing spending keys.
   Missing accounts and pools grant no authority. Derived-pool declarations do not authorize
   standalone transparent keys or scripts. Custom mutable providers must override
-  `SpendAuthorityProvider.updates` and serialize updates and snapshots on the provider's monitor;
+  `SpendAuthorityProvider.updates` to signal on collection and after changes, and serialize
+  updates and snapshots on the provider's monitor;
   `MutableSpendAuthorityProvider` handles both. Static providers need no changes.
 - `WalletBalance.watchOnly` reports funds outside the declared signing capabilities.
   It is included in `total`, but not in `available` or `pending`; `total` still excludes
@@ -53,6 +54,9 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   witnesses. Such funds are reported as pending, not as an empty or immediately redeemable card.
 
 ### Fixed
+- Balance queries and publication use the same captured signing-capability declaration,
+  including custom providers that change away from and back to that declaration during a read.
+  No call-site edits are needed.
 - Slipstream balance refreshes cannot recreate an erased wallet after the synchronizer closes.
   No call-site edits are needed.
 - `Synchronizer` accepts anchor-recovery scan ranges, allowing usable spending anchors

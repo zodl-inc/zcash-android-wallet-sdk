@@ -59,9 +59,9 @@ internal class SlipstreamEngine(
 
     fun observeAuthority(scope: CoroutineScope, refresh: suspend () -> Unit) = balanceGate.observe(scope, refresh)
 
-    suspend fun seedBalances(readSummary: suspend () -> WalletSummary?) {
+    suspend fun seedBalances(readSummary: suspend (SpendAuthority) -> WalletSummary?) {
         val read = balanceGate.capture()
-        readSummary()?.let { summary ->
+        readSummary(read.authority)?.let { summary ->
             balanceGate.publish(read) { walletBalances.value = summary.accountBalances }
         }
     }

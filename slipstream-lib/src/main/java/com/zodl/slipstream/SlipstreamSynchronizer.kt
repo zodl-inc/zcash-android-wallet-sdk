@@ -2506,7 +2506,7 @@ class SlipstreamSynchronizer internal constructor(
                             .loadLast(applicationContext, zcashNetwork)
                             .treeState()
                     },
-                    dbWalletSummary = { typesafeBackend.getWalletSummary() },
+                    dbWalletSummary = { authority -> typesafeBackend.getWalletSummary(authority) },
                     totalMemoryBytes = totalMemoryBytes,
                     exactBirthdayTreeState =
                         if (birthdayResolved != null && walletInitMode == WalletInitMode.RestoreWallet) {

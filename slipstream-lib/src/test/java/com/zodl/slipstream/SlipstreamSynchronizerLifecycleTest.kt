@@ -25,6 +25,7 @@ import cash.z.ecc.android.sdk.model.PercentDecimal
 import cash.z.ecc.android.sdk.model.Proposal
 import cash.z.ecc.android.sdk.model.RecipientAddress
 import cash.z.ecc.android.sdk.model.SdkFlags
+import cash.z.ecc.android.sdk.model.SpendAuthority
 import cash.z.ecc.android.sdk.model.TransactionId
 import cash.z.ecc.android.sdk.model.WalletBalance
 import cash.z.ecc.android.sdk.model.Zatoshi
@@ -2585,10 +2586,17 @@ class SlipstreamSynchronizerLifecycleTest {
         runBlocking { `when`(engine.stopForWalletChange()).thenReturn(true) }
         runBlocking {
             doAnswer { invocation ->
-                val readSummary = invocation.getArgument<suspend () -> WalletSummary?>(0)
-                runBlocking { readSummary()?.let { engine.walletBalances.value = it.accountBalances } }
+                val readSummary = invocation.getArgument<suspend (SpendAuthority) -> WalletSummary?>(0)
+                runBlocking {
+                    readSummary(SpendAuthority.NONE)?.let {
+                        engine.walletBalances.value = it.accountBalances
+                    }
+                }
                 Unit
-            }.`when`(engine).seedBalances(org.mockito.ArgumentMatchers.any<suspend () -> WalletSummary?>() ?: { null })
+            }.`when`(engine).seedBalances(
+                org.mockito.ArgumentMatchers.any<suspend (SpendAuthority) -> WalletSummary?>()
+                    ?: { null }
+            )
         }
 
         return SlipstreamSynchronizer(
@@ -2633,7 +2641,7 @@ class SlipstreamSynchronizerLifecycleTest {
         fallbackCheckpointHeight: suspend () -> Long = { FALLBACK_CHECKPOINT },
         treeState: suspend (BlockHeight?) -> TreeState = { TreeState(TREE_STATE) },
         lastCheckpointTreeState: suspend () -> TreeState = { TreeState(TREE_STATE) },
-        dbWalletSummary: suspend () -> WalletSummary? = { null },
+        dbWalletSummary: suspend (SpendAuthority) -> WalletSummary? = { null },
         totalMemoryBytes: Long = TOTAL_MEMORY_BYTES,
         exactBirthdayTreeState: (suspend (BlockHeight) -> TreeState?)? = null,
         birthdayResolved: CompletableDeferred<Boolean>? = null

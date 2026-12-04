@@ -427,8 +427,10 @@ internal class TypesafeBackendImpl(
 
     override suspend fun fixWitnesses() = backend.fixWitnesses()
 
-    override suspend fun getWalletSummary(): WalletSummary? =
-        backend.getWalletSummary(authorityProvider.snapshot().toBackendEncoding())?.let { jniWalletSummary ->
+    override suspend fun getWalletSummary(): WalletSummary? = getWalletSummary(authorityProvider.snapshot())
+
+    override suspend fun getWalletSummary(authority: SpendAuthority): WalletSummary? =
+        backend.getWalletSummary(authority.toBackendEncoding())?.let { jniWalletSummary ->
             WalletSummary.new(jniWalletSummary)
         }
 

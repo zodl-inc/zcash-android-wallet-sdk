@@ -60,14 +60,16 @@ class SpendAuthority(
  * An operation already in flight retains its captured snapshot; an update affects subsequent operations.
  * Creating transactions or an unsigned PCZT from a saved proposal also requires the current declaration
  * for its actual input pools. Supplying a spending key does not override this SDK policy.
- * Balance publications discard obsolete snapshots; mutable updates refresh even stopped wallets.
+ * Balance publications validate the query's captured declaration. Providers with [updates] notifications
+ * refresh even stopped wallets; changing a snapshot-only provider does not schedule a refresh.
  */
 fun interface SpendAuthorityProvider {
     /** Returns the current declared capabilities without performing I/O or accessing secrets. */
     fun snapshot(): SpendAuthority
 
     /**
-     * Signals declaration changes, independently of scanning. Static providers need not override this.
+     * Signals declaration changes, independently of scanning. Custom mutable providers must override
+     * this with a flow that signals on collection and after updates. Static providers need not override it.
      * Mutable implementations must serialize updates and snapshots on this provider's monitor.
      */
     val updates: Flow<Unit> get() = emptyFlow()

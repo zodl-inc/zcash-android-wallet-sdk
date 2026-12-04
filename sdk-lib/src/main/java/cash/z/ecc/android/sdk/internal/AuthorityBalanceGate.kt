@@ -18,6 +18,7 @@ internal class AuthorityBalanceGate(
     private var nextRead = 0L
     private var published = 0L
 
+    /** The query must use [authority] verbatim, without asking the provider for another snapshot. */
     class Read internal constructor(
         val authority: SpendAuthority,
         internal val revision: Long?,

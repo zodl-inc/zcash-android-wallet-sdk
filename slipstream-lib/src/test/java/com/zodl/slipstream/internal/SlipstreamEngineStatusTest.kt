@@ -1,7 +1,10 @@
 package com.zodl.slipstream.internal
 
 import cash.z.ecc.android.sdk.Synchronizer.Status
+import cash.z.ecc.android.sdk.internal.Backend
+import cash.z.ecc.android.sdk.internal.TypesafeBackendImpl
 import cash.z.ecc.android.sdk.internal.model.JniAccountSpendAuthority
+import cash.z.ecc.android.sdk.internal.model.JniWalletSummary
 import cash.z.ecc.android.sdk.internal.model.ScanProgress
 import cash.z.ecc.android.sdk.internal.model.WalletSummary
 import cash.z.ecc.android.sdk.model.AccountSpendAuthority
@@ -25,11 +28,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Test
+import org.mockito.Mockito.mock
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -44,6 +50,71 @@ import kotlin.test.assertTrue
  * [serverReached] compares with.
  */
 class SlipstreamEngineStatusTest {
+    private class CustomProvider : SpendAuthorityProvider {
+        private var current = SpendAuthority.NONE
+        private val signals = MutableStateFlow(0)
+        override val updates = signals.map { Unit }
+
+        override fun snapshot(): SpendAuthority = synchronized(this) { current }
+
+        fun update(authority: SpendAuthority) {
+            synchronized(this) {
+                current = authority
+                signals.value += 1
+            }
+        }
+    }
+
+    @Test
+    fun custom_provider_aba_cannot_substitute_preparation_seed_authority() =
+        runBlocking {
+            val account = AccountUuid.new(ByteArray(16) { 1 })
+            val held = SpendAuthority(mapOf(account to AccountSpendAuthority(setOf(TransactionPool.ORCHARD))))
+            val provider = CustomProvider()
+            val h = Harness(provider)
+            h.native.fundedAccount = account
+            var queried: Array<JniAccountSpendAuthority> = emptyArray()
+            val raw =
+                object : Backend by mock(Backend::class.java) {
+                    override suspend fun getWalletSummary(authority: Array<JniAccountSpendAuthority>): JniWalletSummary? {
+                        queried = authority
+                        return null
+                    }
+                }
+            val typesafe = TypesafeBackendImpl(raw, provider)
+            try {
+                h.engine.seedBalances { captured ->
+                    provider.update(held)
+                    typesafe.getWalletSummary(captured)
+                    provider.update(SpendAuthority.NONE)
+                    val summary = h.native.walletSummary(HANDLE, 0, 0, true, queried)!!
+                    WalletSummary(
+                        summary.toAccountBalances(isRecovering = false, tipFresh = true),
+                        BlockHeight(100),
+                        BlockHeight(100),
+                        ScanProgress(1, 1),
+                        null,
+                        0u,
+                        0u,
+                        0u
+                    )
+                }
+                assertTrue(queried.isEmpty(), "the seed query must use captured A, not intermediate B")
+                assertEquals(
+                    Zatoshi(0),
+                    h.engine.walletBalances.value!![account]!!
+                        .orchard.available
+                )
+                assertEquals(
+                    Zatoshi(100),
+                    h.engine.walletBalances.value!![account]!!
+                        .orchard.watchOnly
+                )
+            } finally {
+                h.close()
+            }
+        }
+
     private class FakeNative : EngineNative {
         @Volatile
         var snapshot: SlipstreamSnapshot = snapshotOf(ENGINE_STATE_IDLE)

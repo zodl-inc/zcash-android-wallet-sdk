@@ -77,6 +77,7 @@ import cash.z.ecc.android.sdk.model.FirstClassByteArray
 import cash.z.ecc.android.sdk.model.PercentDecimal
 import cash.z.ecc.android.sdk.model.RawTransaction
 import cash.z.ecc.android.sdk.model.SdkFlags
+import cash.z.ecc.android.sdk.model.SpendAuthority
 import cash.z.ecc.android.sdk.model.TransactionId
 import cash.z.ecc.android.sdk.model.TransactionSubmitResult
 import cash.z.ecc.android.sdk.model.UnifiedAddressRequest
@@ -924,7 +925,7 @@ class CompactBlockProcessor internal constructor(
      */
     internal suspend fun refreshWalletSummary(): Triple<UInt, UInt, UInt> {
         val read = balanceGate.capture()
-        when (val result = getWalletSummary(backend)) {
+        when (val result = getWalletSummary(backend, read.authority)) {
             is GetWalletSummaryResult.Success -> {
                 val scanProgress = result.walletSummary.scanProgress
                 val recoveryProgress = result.walletSummary.recoveryProgress
@@ -1637,9 +1638,12 @@ class CompactBlockProcessor internal constructor(
      * @return the latest wallet summary calculated by the Rust layer and wrapped in [GetWalletSummaryResult]
      */
     @VisibleForTesting
-    internal suspend fun getWalletSummary(backend: TypesafeBackend): GetWalletSummaryResult =
+    internal suspend fun getWalletSummary(
+        backend: TypesafeBackend,
+        authority: SpendAuthority
+    ): GetWalletSummaryResult =
         runCatching {
-            backend.getWalletSummary()
+            backend.getWalletSummary(authority)
         }.onSuccess {
             Twig.verbose { "Successfully called getWalletSummary with result: $it" }
         }.onFailure {

@@ -53,6 +53,8 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   witnesses. Such funds are reported as pending, not as an empty or immediately redeemable card.
 
 ### Fixed
+- Slipstream balance refreshes cannot recreate an erased wallet after the synchronizer closes.
+  No call-site edits are needed.
 - `Synchronizer` accepts anchor-recovery scan ranges, allowing usable spending anchors
   to be restored after rewinds, account imports, and chain-tip advances. No call-site edits are needed.
 

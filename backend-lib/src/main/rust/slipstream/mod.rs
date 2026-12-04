@@ -1102,7 +1102,9 @@ pub extern "C" fn Java_com_zodl_slipstream_SlipstreamNative_readQuery<'local>(
     unwrap_exc_or(&mut env, res, std::ptr::null_mut())
 }
 
-/// `free`: cancel everything and drop the runtime. The task is aborted BEFORE the runtime is
+/// `free`: cancel the engine task and drop the runtime. Detached summary readers hold only
+/// their own cache references and use non-creating, read-only database connections.
+/// The task is aborted BEFORE the runtime is
 /// dropped (dropping a Runtime with live tasks panics on some platforms). After this the
 /// `jlong` is dangling — the Kotlin owner MUST zero it immediately and route `free` through
 /// the same dispatcher as every other call.
@@ -1217,7 +1219,7 @@ mod tests {
 
     /// A JNI handle around a fresh engine handle in `state`, with no pass and no wallet file:
     /// the stops and the start's quiesce touch neither the network nor the database.
-    fn handle_in(state: SyncState) -> JniSlipstreamHandle {
+    pub(super) fn handle_in(state: SyncState) -> JniSlipstreamHandle {
         let runtime = Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()

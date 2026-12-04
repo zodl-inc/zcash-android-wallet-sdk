@@ -48,7 +48,6 @@ use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
 use zcash_client_sqlite::AccountUuid;
 use zcash_client_sqlite::WalletDb;
 use zcash_client_sqlite::util::SystemClock;
-use zcash_protocol::consensus::Network;
 use zcash_protocol::value::ZatBalance;
 
 use super::JniSlipstreamHandle;
@@ -100,94 +99,27 @@ pub(crate) fn wallet_summary_object<'local>(
     let network = handle.inner.network;
     let snap = handle.inner.snapshot();
 
-    // ── [E-1] Serve-cached + refresh (mirrors the iOS/macOS reference rationing) — the walk
-    // is rationed HERE, so hosts may call this every tick:
-    //   • no cache yet → ONE synchronous walk (also validates the confirmations policy and
-    //     throws on bad input), priming the cache;
-    //   • cache present → serve it immediately, and — when the pass crossed a range boundary,
-    //     the state changed, or (outside a scan) the 2 s idle TTL elapsed — spawn ONE
-    //     background walk (owns only clones + Arcs, so it is safe against `free` racing it)
-    //     that swaps the cache for later calls.
-    // Between boundaries while syncing, an unchanged authority needs no walk. A changed authority
-    // invalidates the cache immediately, so a revoked capability cannot serve old spendable values.
-    // The recovery replacement below re-reads the cheap view on every call.
-    let cached: Option<SummaryCacheEntry> = {
-        let guard = handle
-            .summary_cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        guard
-            .as_ref()
-            .and_then(|entry| entry.for_authority(authority))
-    };
-
-    let summary = match cached {
-        None => {
-            // First call on this handle: walk synchronously and prime the cache.
-            let walked = walk_summary(
+    let thread_db_path = db_path.clone();
+    let thread_authority = authority.clone();
+    let summary = match cached_summary(
+        handle,
+        snap.ranges_completed,
+        snap.state,
+        authority,
+        move || {
+            walk_summary(
                 crate::system_rng(),
-                db_path,
+                &thread_db_path,
                 network,
                 trusted,
                 untrusted,
                 allow_zero_conf_shielding,
-                authority,
-            )?;
-            if let Some(ref s) = walked {
-                *handle
-                    .summary_cache
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = Some(SummaryCacheEntry {
-                    captured_at: Instant::now(),
-                    ranges_completed: snap.ranges_completed,
-                    state: snap.state,
-                    summary: s.clone(),
-                    authority: authority.clone(),
-                });
-            }
-            match walked {
-                Some(s) => s,
-                None => return Ok(std::ptr::null_mut()),
-            }
-        }
-        Some(entry) => {
-            let boundary_crossed =
-                snap.ranges_completed != entry.ranges_completed || snap.state != entry.state;
-            let idle_ttl_due = snap.state != 1 && entry.captured_at.elapsed() >= SUMMARY_IDLE_TTL;
-            if (boundary_crossed || idle_ttl_due)
-                && !handle.summary_refresh_inflight.swap(true, Ordering::SeqCst)
-            {
-                // Spawn ONE background walk; it owns only clones + Arcs, so it is safe against
-                // `free()` racing it, and it swaps the cache for later calls.
-                let cache = Arc::clone(&handle.summary_cache);
-                let inflight = Arc::clone(&handle.summary_refresh_inflight);
-                let thread_db_path = db_path.clone();
-                let (ranges_at, state_at) = (snap.ranges_completed, snap.state);
-                let thread_authority = authority.clone();
-                std::thread::spawn(move || {
-                    if let Ok(Some(s)) = walk_summary(
-                        crate::system_rng(),
-                        &thread_db_path,
-                        network,
-                        trusted,
-                        untrusted,
-                        allow_zero_conf_shielding,
-                        &thread_authority,
-                    ) {
-                        *cache.lock().unwrap_or_else(|p| p.into_inner()) =
-                            Some(SummaryCacheEntry {
-                                captured_at: Instant::now(),
-                                ranges_completed: ranges_at,
-                                state: state_at,
-                                summary: s,
-                                authority: thread_authority,
-                            });
-                    }
-                    inflight.store(false, Ordering::SeqCst);
-                });
-            }
-            entry.summary
-        }
+                &thread_authority,
+            )
+        },
+    )? {
+        Some(summary) => summary,
+        None => return Ok(std::ptr::null_mut()),
     };
 
     // Phase resolution keyed on the engine's `is_recovering` (its fail-safe latch already
@@ -322,6 +254,67 @@ pub(crate) fn wallet_summary_object<'local>(
     Ok(summary_obj.into_raw())
 }
 
+/// Primes synchronously; otherwise serves the authority-scoped cache and schedules at most one
+/// detached refresh at a boundary or idle TTL. The read must never create a missing wallet file.
+fn cached_summary(
+    handle: &JniSlipstreamHandle,
+    ranges_completed: u64,
+    state: u8,
+    authority: &SpendAuthority<AccountUuid>,
+    walk: impl FnOnce() -> anyhow::Result<Option<WalletSummary<AccountUuid>>> + Send + 'static,
+) -> anyhow::Result<Option<WalletSummary<AccountUuid>>> {
+    let cached = handle
+        .summary_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|entry| entry.for_authority(authority));
+    match cached {
+        None => {
+            let walked = walk()?;
+            if let Some(ref summary) = walked {
+                *handle
+                    .summary_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(SummaryCacheEntry {
+                    captured_at: Instant::now(),
+                    ranges_completed,
+                    state,
+                    summary: summary.clone(),
+                    authority: authority.clone(),
+                });
+            }
+            Ok(walked)
+        }
+        Some(entry) => {
+            let boundary_crossed =
+                ranges_completed != entry.ranges_completed || state != entry.state;
+            let idle_ttl_due = state != 1 && entry.captured_at.elapsed() >= SUMMARY_IDLE_TTL;
+            if (boundary_crossed || idle_ttl_due)
+                && !handle.summary_refresh_inflight.swap(true, Ordering::SeqCst)
+            {
+                let cache = Arc::clone(&handle.summary_cache);
+                let inflight = Arc::clone(&handle.summary_refresh_inflight);
+                let authority = authority.clone();
+                std::thread::spawn(move || {
+                    if let Ok(Some(summary)) = walk() {
+                        *cache.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(SummaryCacheEntry {
+                                captured_at: Instant::now(),
+                                ranges_completed,
+                                state,
+                                summary,
+                                authority,
+                            });
+                    }
+                    inflight.store(false, Ordering::SeqCst);
+                });
+            }
+            Ok(Some(entry.summary))
+        }
+    }
+}
+
 /// Builds the ZIP-315 confirmations policy from the three flattened scalars (the JNI binding
 /// contract §3.9): `(0, 0, _)` selects the defaults `{3, 10, true}`; `trusted == 0 &&
 /// untrusted != 0` is a validation error; otherwise `trusted` must be `<= untrusted`.
@@ -346,24 +339,35 @@ fn build_policy(
 }
 
 /// One upstream `get_wallet_summary` walk — the expensive read the E-1 cache rations. Opens a
-/// fresh `WalletDb` over the caller's `rng` (the same `WalletDb::for_path(path, params,
-/// SystemClock, rng)` shape as the published Android SDK) and returns the summary, or `None` for "no balance data yet". Takes
+/// read-only `WalletDb` over the caller's `rng`, without creating a missing wallet,
+/// and returns the summary, or `None` for "no balance data yet". Takes
 /// the raw confirmations scalars (all `Copy`) so it is callable both synchronously and from the
 /// background refresh thread.
 fn walk_summary(
     rng: impl CryptoRng,
     db_path: &Path,
-    network: Network,
+    network: impl zcash_protocol::consensus::Parameters,
     trusted: u32,
     untrusted: u32,
     allow_zero_conf_shielding: bool,
     authority: &SpendAuthority<AccountUuid>,
 ) -> anyhow::Result<Option<WalletSummary<AccountUuid>>> {
     let policy = build_policy(trusted, untrusted, allow_zero_conf_shielding)?;
-    let db = WalletDb::for_path(db_path, network, SystemClock, rng)
-        .map_err(|e| anyhow!("open wallet db: {e}"))?;
+    let conn = open_summary_connection(db_path)?;
+    rusqlite::vtab::array::load_module(&conn)?;
+    let db = WalletDb::from_connection(conn, network, SystemClock, rng);
     db.get_wallet_summary(policy, authority)
         .map_err(|e| anyhow!("get_wallet_summary: {e}"))
+}
+
+fn open_summary_connection(db_path: &Path) -> anyhow::Result<rusqlite::Connection> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| anyhow!("open wallet summary db: {e}"))?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    Ok(conn)
 }
 
 /// A signed zatoshi i64 from any balance component (mirrors backend-lib:
@@ -447,10 +451,7 @@ fn scan_progress<'local>(
 fn read_recovery_nets(
     db_path: &std::path::Path,
 ) -> anyhow::Result<std::collections::HashMap<[u8; 16], i64>> {
-    let conn =
-        rusqlite::Connection::open(db_path).map_err(|e| anyhow!("recovery balance open: {e}"))?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(|e| anyhow!("recovery balance busy_timeout: {e}"))?;
+    let conn = open_summary_connection(db_path)?;
     let rows = slipstream_core::reconcile::recovery_balances(&conn)
         .map_err(|e| anyhow!("recovery balance query: {e}"))?;
     let mut nets: std::collections::HashMap<[u8; 16], i64> = std::collections::HashMap::new();
@@ -466,6 +467,160 @@ fn read_recovery_nets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct SummaryTestDir(std::path::PathBuf);
+
+    impl SummaryTestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "slipstream-summary-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn db_path(&self) -> std::path::PathBuf {
+            self.0.join("data.db")
+        }
+
+        fn files(&self) -> Vec<std::path::PathBuf> {
+            ["data.db", "data.db-wal", "data.db-shm", "data.db-journal"]
+                .map(|name| self.0.join(name))
+                .to_vec()
+        }
+    }
+
+    impl Drop for SummaryTestDir {
+        fn drop(&mut self) {
+            for file in self.files() {
+                let _ = std::fs::remove_file(file);
+            }
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn summary_connection_reads_funded_wallet_without_write_access() {
+        use crate::send_max::tests::{NOTE_VALUE, Received, ironwood_active_network, wallet_with};
+        use zcash_client_backend::data_api::Account;
+
+        let wallet = wallet_with(ironwood_active_network(), &[Received::Orchard(NOTE_VALUE)]);
+        let account = wallet.test_account().unwrap().id();
+        let dir = SummaryTestDir::new();
+        let path = dir.db_path();
+        wallet
+            .wallet()
+            .conn()
+            .execute("VACUUM INTO ?1", [&path.to_str().unwrap()])
+            .unwrap();
+        let conn = open_summary_connection(&path).unwrap();
+        assert!(conn.is_readonly("main").unwrap());
+        assert!(
+            conn.execute_batch("CREATE TABLE summary_must_not_write (id INTEGER)")
+                .is_err()
+        );
+        drop(conn);
+        let summary = walk_summary(
+            crate::system_rng(),
+            &path,
+            *wallet.network(),
+            0,
+            0,
+            true,
+            &crate::spend_authority::all_derived_pools(account),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            summary.account_balances()[&account]
+                .orchard_balance()
+                .spendable_value(),
+            zcash_protocol::value::Zatoshis::const_from_u64(NOTE_VALUE),
+        );
+    }
+
+    #[test]
+    fn detached_idle_refresh_cannot_recreate_wallet_after_close_and_delete() {
+        use crate::send_max::tests::{NOTE_VALUE, Received, ironwood_active_network, wallet_with};
+        use std::sync::{Barrier, mpsc};
+        use zcash_client_backend::data_api::Account;
+
+        let wallet = wallet_with(ironwood_active_network(), &[Received::Orchard(NOTE_VALUE)]);
+        let account = wallet.test_account().unwrap().id();
+        let authority = crate::spend_authority::all_derived_pools(account);
+        let summary = wallet
+            .wallet()
+            .get_wallet_summary(ConfirmationsPolicy::default(), &authority)
+            .unwrap()
+            .unwrap();
+        let dir = SummaryTestDir::new();
+        let path = dir.db_path();
+        wallet
+            .wallet()
+            .conn()
+            .execute("VACUUM INTO ?1", [&path.to_str().unwrap()])
+            .unwrap();
+        let mut handle =
+            super::super::tests::handle_in(slipstream_core::ffi_handle::SyncState::Idle);
+        handle.inner.wallet_db_path = path.clone();
+        *handle.summary_cache.lock().unwrap() = Some(SummaryCacheEntry {
+            captured_at: Instant::now() - SUMMARY_IDLE_TTL,
+            ranges_completed: 0,
+            state: 0,
+            summary,
+            authority,
+        });
+        let release = Arc::new(Barrier::new(2));
+        let worker_release = Arc::clone(&release);
+        let (arrived, before_open) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let network = *wallet.network();
+        let query_path = path.clone();
+        let equivalent = crate::spend_authority::all_derived_pools(account);
+        let query_authority = equivalent.clone();
+        assert!(
+            cached_summary(&handle, 0, 0, &equivalent, move || {
+                arrived.send(()).unwrap();
+                worker_release.wait();
+                let walked = walk_summary(
+                    crate::system_rng(),
+                    &query_path,
+                    network,
+                    0,
+                    0,
+                    true,
+                    &query_authority,
+                );
+                finished.send(walked.is_err()).unwrap();
+                walked
+            })
+            .unwrap()
+            .is_some()
+        );
+        before_open.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The stopped handle has no runtime task; free drops this same native owner.
+        drop(handle);
+        for file in dir.files() {
+            if file.exists() {
+                std::fs::remove_file(file).unwrap();
+            }
+        }
+        release.wait();
+        assert!(result.recv_timeout(Duration::from_secs(10)).unwrap());
+        for file in dir.files() {
+            assert!(
+                !file.exists(),
+                "detached summary recreated {}",
+                file.display()
+            );
+        }
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
 
     #[test]
     fn cached_balances_cannot_be_reused_under_a_changed_authority() {

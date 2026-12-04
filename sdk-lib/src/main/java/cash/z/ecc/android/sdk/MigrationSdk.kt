@@ -1209,12 +1209,16 @@ interface OrchardMigrationSdk {
          * instead of assuming one, and every other method degrades to its "nothing to do" answer
          * or throws (see [cash.z.ecc.android.sdk.internal.OrchardMigrationSdkImpl]'s doc).
          */
+        @Suppress("LongParameterList")
         fun new(
             appContext: android.content.Context,
             zcashNetwork: cash.z.ecc.android.sdk.model.ZcashNetwork,
             lightWalletEndpoint: co.electriccoin.lightwallet.client.model.LightWalletEndpoint,
             account: cash.z.ecc.android.sdk.model.AccountUuid?,
-            alias: String = cash.z.ecc.android.sdk.ext.ZcashSdk.DEFAULT_ALIAS
+            alias: String = cash.z.ecc.android.sdk.ext.ZcashSdk.DEFAULT_ALIAS,
+            spendAuthorityProvider: cash.z.ecc.android.sdk.model.SpendAuthorityProvider =
+                cash.z.ecc.android.sdk.model
+                    .SpendAuthorityProvider { cash.z.ecc.android.sdk.model.SpendAuthority.NONE }
         ): OrchardMigrationSdk {
             val ctx = appContext.applicationContext
             return cash.z.ecc.android.sdk.internal.OrchardMigrationSdkImpl(
@@ -1224,7 +1228,7 @@ interface OrchardMigrationSdk {
                 account = account,
                 migrationBackend =
                     cash.z.ecc.android.sdk.internal
-                        .TypesafeMigrationBackendImpl(),
+                        .TypesafeMigrationBackendImpl(spendAuthorityProvider),
                 chainTipEstimator =
                     cash.z.ecc.android.sdk.internal.LazyDataDbChainTipEstimator(
                         context = ctx,

@@ -104,12 +104,12 @@ pub(crate) fn unscanned_wallet(network: LocalNetwork) -> TestWallet {
 /// Mines a block paying `note` to the wallet's own account, returning the block's height.
 pub(crate) fn receive(st: &mut TestWallet, note: Received) -> BlockHeight {
     let usk = st.test_account().unwrap().usk().clone();
-    let orchard_fvk = || orchard::keys::FullViewingKey::from(usk.orchard());
+    let orchard_fvk = || orchard::keys::FullViewingKey::from(usk.orchard().unwrap());
     let value = |v| Zatoshis::const_from_u64(v);
     let external = AddressType::DefaultExternal;
     match note {
         Received::Sapling(v) => {
-            let fvk = usk.sapling().to_diversifiable_full_viewing_key();
+            let fvk = usk.sapling().unwrap().to_diversifiable_full_viewing_key();
             st.generate_next_block(&fvk, external, value(v)).0
         }
         Received::Orchard(v) => st.generate_next_block(&orchard_fvk(), external, value(v)).0,
@@ -226,7 +226,76 @@ pub(crate) fn propose_max(
 ) -> Result<TestProposal, ProposalRejection> {
     let account = st.test_account().unwrap().id();
     let network = *st.network();
-    propose(st.wallet_mut(), &network, account, request)
+    propose(
+        st.wallet_mut(),
+        &network,
+        account,
+        request,
+        &crate::spend_authority::all_derived_pools(account),
+    )
+}
+
+/// Balance classification and selection use the same explicit declaration, not the stored UFVK.
+#[test]
+fn explicit_authority_controls_balances_and_send_max_without_accessing_keys() {
+    use std::collections::HashMap;
+    use zcash_client_backend::data_api::{
+        WalletRead,
+        spend_authority::{AccountSpendAuthority, SpendAuthority},
+    };
+    use zcash_protocol::PoolType;
+
+    let mut st = wallet_with(
+        ironwood_active_network(),
+        &[Received::Orchard(NOTE_VALUE), Received::Sapling(NOTE_VALUE)],
+    );
+    let account = st.test_account().unwrap().id();
+    let network = *st.network();
+    let recipient = external_recipient(&st);
+    let none = SpendAuthority::none();
+    let summary = st
+        .wallet()
+        .get_wallet_summary(send_max_confirmations_policy(), &none)
+        .unwrap()
+        .unwrap();
+    let balance = summary.account_balances().get(&account).unwrap();
+    assert_eq!(balance.orchard_balance().spendable_value(), Zatoshis::ZERO);
+    assert_eq!(
+        balance.orchard_balance().watch_only_value(),
+        Zatoshis::const_from_u64(NOTE_VALUE)
+    );
+    assert_eq!(
+        balance.sapling_balance().watch_only_value(),
+        Zatoshis::const_from_u64(NOTE_VALUE)
+    );
+
+    let orchard = SpendAuthority::new(HashMap::from([(
+        account,
+        AccountSpendAuthority::for_pools(BTreeSet::from([PoolType::ORCHARD])),
+    )]));
+    let proposal = propose(
+        st.wallet_mut(),
+        &network,
+        account,
+        SendMaxRequest::spendable_to(recipient.clone(), None),
+        &orchard,
+    )
+    .expect("explicit Orchard authority selects only Orchard");
+    assert_eq!(
+        spent_pools(&proposal),
+        BTreeSet::from([ShieldedPool::Orchard])
+    );
+    assert!(
+        propose(
+            st.wallet_mut(),
+            &network,
+            account,
+            SendMaxRequest::spendable_to(recipient, None),
+            &none,
+        )
+        .is_err(),
+        "revoked authority selects no notes"
+    );
 }
 
 /// The user's Send Max of the test wallet's whole spendable balance to `recipient`, with no memo.
@@ -273,6 +342,7 @@ fn try_propose_payment(
         &SpendPolicy::default(),
         lock_inputs,
         None,
+        &crate::spend_authority::all_derived_pools(account),
     )
     .map_err(classify)
 }
@@ -687,7 +757,8 @@ pub(crate) fn wallet_with_too_many_notes_on(network: LocalNetwork) -> TestWallet
 /// [`small_note_value`]: more than the marginal fee it costs to spend.
 pub(crate) fn wallet_with_orchard_notes_on(network: LocalNetwork, count: usize) -> TestWallet {
     let mut st = unscanned_wallet(network);
-    let fvk = orchard::keys::FullViewingKey::from(st.test_account().unwrap().usk().orchard());
+    let fvk =
+        orchard::keys::FullViewingKey::from(st.test_account().unwrap().usk().orchard().unwrap());
     let output = FakeCompactOutput::new(
         fvk,
         AddressType::DefaultExternal,

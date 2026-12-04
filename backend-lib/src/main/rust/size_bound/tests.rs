@@ -415,6 +415,7 @@ fn a_transfer_over_the_bound_is_refused_with_the_same_category() {
         Zatoshis::const_from_u64(78 * (small_note_value() - marginal_fee())),
         None,
         &bound,
+        &crate::spend_authority::all_derived_pools(account),
     )
     .expect_err("the transfer is refused");
 

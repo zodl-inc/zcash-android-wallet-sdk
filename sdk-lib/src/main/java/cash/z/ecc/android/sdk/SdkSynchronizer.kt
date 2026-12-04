@@ -82,6 +82,8 @@ import cash.z.ecc.android.sdk.model.RawTransaction
 import cash.z.ecc.android.sdk.model.RecipientAddress
 import cash.z.ecc.android.sdk.model.SdkFlags
 import cash.z.ecc.android.sdk.model.SingleUseTransparentAddress
+import cash.z.ecc.android.sdk.model.SpendAuthority
+import cash.z.ecc.android.sdk.model.SpendAuthorityProvider
 import cash.z.ecc.android.sdk.model.SubmitRejection
 import cash.z.ecc.android.sdk.model.TransactionId
 import cash.z.ecc.android.sdk.model.TransactionOutput
@@ -123,6 +125,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -554,8 +557,12 @@ class SdkSynchronizer private constructor(
         fetchFastestServers.confirmServerSwitch(endpoint)
 
     internal fun start() {
+        authorityJob?.cancel()
+        authorityJob = processor.observeAuthority(coroutineScope)
         coroutineScope.onReady()
     }
+
+    private var authorityJob: kotlinx.coroutines.Job? = null
 
     override fun close() {
         // Note that stopping will continue asynchronously.  Race conditions with starting a new synchronizer are
@@ -563,6 +570,7 @@ class SdkSynchronizer private constructor(
         val shutdownJob =
             coroutineScope.launch {
                 Twig.info { "Stopping synchronizer $synchronizerKey…" }
+                authorityJob?.cancelAndJoin()
                 processor.stop()
                 lazyTorClient?.dispose()
                 walletClient.dispose()
@@ -589,6 +597,7 @@ class SdkSynchronizer private constructor(
             val shutdownJob =
                 coroutineScope.launch {
                     Twig.info { "Stopping synchronizer $synchronizerKey…" }
+                    authorityJob?.cancelAndJoin()
                     processor.stop()
                     lazyTorClient?.dispose()
                     walletClient.dispose()
@@ -1607,7 +1616,8 @@ internal object DefaultSynchronizerFactory {
         network: ZcashNetwork,
         alias: String,
         saplingParamTool: SaplingParamTool,
-        coordinator: DatabaseCoordinator
+        coordinator: DatabaseCoordinator,
+        spendAuthorityProvider: SpendAuthorityProvider = SpendAuthorityProvider { SpendAuthority.NONE }
     ): TypesafeBackend =
         TypesafeBackendImpl(
             RustBackend.new(
@@ -1616,7 +1626,8 @@ internal object DefaultSynchronizerFactory {
                 saplingOutputFile = saplingParamTool.outputParamsFile,
                 saplingSpendFile = saplingParamTool.spendParamsFile,
                 zcashNetworkId = network.id
-            )
+            ),
+            spendAuthorityProvider
         )
 
     @Suppress("LongParameterList")
@@ -1688,7 +1699,8 @@ internal object DefaultSynchronizerFactory {
             sdkFlags = sdkFlags,
             saplingParamFetcher = saplingParamFetcher,
             pendingSubmitPlanStore = pendingSubmitPlanStore,
-            submitPlanExecutor = submitPlanExecutor
+            submitPlanExecutor = submitPlanExecutor,
+            authorityProvider = backend.authorityProvider
         )
 }
 

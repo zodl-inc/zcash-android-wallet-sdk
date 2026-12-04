@@ -1,3 +1,5 @@
+@file:Suppress("DEPRECATION")
+
 package cash.z.ecc.android.sdk.model
 
 /**
@@ -8,7 +10,7 @@ package cash.z.ecc.android.sdk.model
  * @param keySource A string identifier or other metadata describing the location of the spending
  *        key corresponding to the provided UFVK. This should be set internally by the wallet app
  *        based on its private enumeration of spending methods it supports.
- * @param purpose Metadata describing whether or not data required for spending should be tracked by the wallet
+ * @param purpose Legacy metadata supplying an optional ZIP 32 derivation, not spend authority.
  * @param ufvk The UFVK used to detect transactions involving the account
  * account's UFVK.
  * @param birthday The wallet birthday height to use as the scan starting point. If null, the

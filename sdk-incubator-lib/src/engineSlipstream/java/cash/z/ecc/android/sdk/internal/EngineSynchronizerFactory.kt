@@ -9,6 +9,9 @@ import cash.z.ecc.android.sdk.WalletInitMode
 import cash.z.ecc.android.sdk.ext.ZcashSdk
 import cash.z.ecc.android.sdk.model.AccountCreateSetup
 import cash.z.ecc.android.sdk.model.BlockHeight
+import cash.z.ecc.android.sdk.model.MutableSpendAuthorityProvider
+import cash.z.ecc.android.sdk.model.SpendAuthority
+import cash.z.ecc.android.sdk.model.SpendAuthorityProvider
 import cash.z.ecc.android.sdk.model.ZcashNetwork
 import co.electriccoin.lightwallet.client.model.LightWalletEndpoint
 import com.zodl.slipstream.SlipstreamSynchronizer
@@ -38,7 +41,8 @@ internal class SlipstreamWalletRequest(
     val isExchangeRateEnabled: Boolean,
     val ohttpClientTraceIdPrefix: String?,
     val engineMemoryFraction: Float,
-    val birthdayResolved: CompletableDeferred<Boolean>? = null
+    val birthdayResolved: CompletableDeferred<Boolean>? = null,
+    val spendAuthorityProvider: SpendAuthorityProvider = SpendAuthorityProvider { SpendAuthority.NONE }
 )
 
 /**
@@ -61,6 +65,7 @@ internal class SlipstreamEngineFactory(
         isTorEnabled: Boolean,
         isExchangeRateEnabled: Boolean,
         ohttpClientTraceIdPrefix: String?,
+        spendAuthorityProvider: SpendAuthorityProvider,
     ): CloseableSynchronizer =
         newSynchronizer(
             SlipstreamWalletRequest(
@@ -74,7 +79,8 @@ internal class SlipstreamEngineFactory(
                 isTorEnabled = isTorEnabled,
                 isExchangeRateEnabled = isExchangeRateEnabled,
                 ohttpClientTraceIdPrefix = ohttpClientTraceIdPrefix,
-                engineMemoryFraction = SlipstreamSynchronizer.FULL_ENGINE_MEMORY
+                engineMemoryFraction = SlipstreamSynchronizer.FULL_ENGINE_MEMORY,
+                spendAuthorityProvider = spendAuthorityProvider
             )
         )
 
@@ -107,6 +113,7 @@ internal class SlipstreamEngineFactory(
         isTorEnabled: Boolean,
         onCriticalError: (Throwable?) -> Boolean,
     ): OpenedCardWallet {
+        val authority = MutableSpendAuthorityProvider()
         val birthdayResolved = if (isBirthdayExact) CompletableDeferred<Boolean>() else null
         val synchronizer =
             newSynchronizer(
@@ -122,7 +129,8 @@ internal class SlipstreamEngineFactory(
                     isExchangeRateEnabled = false,
                     ohttpClientTraceIdPrefix = null,
                     engineMemoryFraction = HELPER_ENGINE_MEMORY_FRACTION,
-                    birthdayResolved = birthdayResolved
+                    birthdayResolved = birthdayResolved,
+                    spendAuthorityProvider = authority
                 )
             )
         synchronizer.onCriticalErrorHandler = onCriticalError
@@ -136,7 +144,8 @@ internal class SlipstreamEngineFactory(
         return OpenedCardWallet(
             synchronizer = synchronizer,
             startsAtBirthday = startsAtBirthday,
-            isDisconnectedUntilFirstPass = true
+            isDisconnectedUntilFirstPass = true,
+            spendAuthorityProvider = authority
         )
     }
 
@@ -163,6 +172,7 @@ internal class SlipstreamEngineFactory(
 private suspend fun newSlipstreamSynchronizer(request: SlipstreamWalletRequest): CloseableSynchronizer =
     SlipstreamSynchronizer.new(
         alias = request.alias,
+        spendAuthorityProvider = request.spendAuthorityProvider,
         birthday = request.birthday,
         context = request.context,
         lightWalletEndpoint = request.lightWalletEndpoint,

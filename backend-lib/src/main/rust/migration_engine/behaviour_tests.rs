@@ -31,19 +31,30 @@ const PRE_NU6_3: LocalNetwork = TestBuilder::<(), ()>::DEFAULT_NETWORK;
 fn propose_immediate(st: &mut TestWallet) -> anyhow::Result<TestProposal> {
     let account = st.test_account().unwrap().id();
     let network = *st.network();
-    super::propose_immediate_send_max(&network, st.wallet_mut(), account)
+    super::propose_immediate_send_max(
+        &network,
+        st.wallet_mut(),
+        account,
+        &crate::spend_authority::all_derived_pools(account),
+    )
 }
 
 /// The engine lane's one-shot crossing proposal for the test wallet's account.
 fn propose_engine(st: &mut TestWallet) -> anyhow::Result<TestProposal> {
     let account = st.test_account().unwrap().id();
     let network = *st.network();
-    crate::migration_send_max::propose_orchard_to_ironwood(st.wallet_mut(), &network, account)
+    crate::migration_send_max::propose_orchard_to_ironwood(
+        st.wallet_mut(),
+        &network,
+        account,
+        &crate::spend_authority::all_derived_pools(account),
+    )
 }
 
 /// The account's own internal Orchard receiver, which both lanes pay.
 fn own_internal_receiver(st: &TestWallet) -> ZcashAddress {
-    let fvk = orchard::keys::FullViewingKey::from(st.test_account().unwrap().usk().orchard());
+    let fvk =
+        orchard::keys::FullViewingKey::from(st.test_account().unwrap().usk().orchard().unwrap());
     zcash_client_backend::address::Receiver::Orchard(
         fvk.address_at(0u32, orchard::keys::Scope::Internal),
     )
@@ -86,6 +97,25 @@ fn wallet_with_an_unconfirmed_orchard_note(network: LocalNetwork) -> TestWallet 
 }
 
 // Immediate lane: `MaxSpendable`, no NU6.3 gate.
+
+#[test]
+fn both_migration_lanes_refuse_funded_accounts_without_declared_authority() {
+    let mut st = wallet_with(ironwood_active_network(), &[Received::Orchard(NOTE_VALUE)]);
+    let account = st.test_account().unwrap().id();
+    let network = *st.network();
+    let none = zcash_client_backend::data_api::spend_authority::SpendAuthority::none();
+
+    assert!(super::propose_immediate_send_max(&network, st.wallet_mut(), account, &none).is_err());
+    assert!(
+        crate::migration_send_max::propose_orchard_to_ironwood(
+            st.wallet_mut(),
+            &network,
+            account,
+            &none
+        )
+        .is_err()
+    );
+}
 
 /// `MaxSpendable` over Orchard only: the spendable Orchard note is swept to the account's own
 /// internal receiver without a memo, and the unconfirmed Orchard note and the Sapling note are

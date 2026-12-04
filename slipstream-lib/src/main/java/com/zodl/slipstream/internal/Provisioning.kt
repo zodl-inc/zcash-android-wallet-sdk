@@ -9,6 +9,7 @@ import cash.z.ecc.android.sdk.model.AccountCreateSetup
 import cash.z.ecc.android.sdk.model.BlockHeight
 import cash.z.ecc.android.sdk.model.FirstClassByteArray
 import cash.z.ecc.android.sdk.model.SdkFlags
+import cash.z.ecc.android.sdk.model.SpendAuthority
 import cash.z.ecc.android.sdk.model.ZcashNetwork
 import cash.z.ecc.android.sdk.tool.CheckpointTool
 import co.electriccoin.lightwallet.client.CombinedWalletClient
@@ -127,7 +128,7 @@ internal class PrepareInputs(
     val fallbackCheckpointHeight: suspend () -> Long,
     val treeState: suspend (BlockHeight?) -> TreeState,
     val lastCheckpointTreeState: suspend () -> TreeState,
-    val dbWalletSummary: suspend () -> WalletSummary?,
+    val dbWalletSummary: suspend (SpendAuthority) -> WalletSummary?,
     val totalMemoryBytes: Long,
     val exactBirthdayTreeState: (suspend (BlockHeight) -> TreeState?)? = null,
     val birthdayResolved: CompletableDeferred<Boolean>? = null

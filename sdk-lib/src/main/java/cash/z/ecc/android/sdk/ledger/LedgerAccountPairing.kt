@@ -1,3 +1,5 @@
+@file:Suppress("DEPRECATION")
+
 package cash.z.ecc.android.sdk.ledger
 
 import cash.z.ecc.android.sdk.model.Account

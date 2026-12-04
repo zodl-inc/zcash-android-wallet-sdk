@@ -52,6 +52,11 @@ class JniAccountBalance(
     val ironwoodValuePending: Long,
     val ironwoodLockedBalance: Long,
     val unshieldedBalance: Long,
+    val saplingWatchOnlyBalance: Long = 0,
+    val orchardWatchOnlyBalance: Long = 0,
+    val ironwoodWatchOnlyBalance: Long = 0,
+    val unshieldedPoolBalance: JniPoolBalance = JniPoolBalance(0, 0, 0, 0, 0),
+    val scriptBalances: Array<JniScriptBalance> = emptyArray(),
 ) {
     init {
         require(accountUuid.size == JNI_ACCOUNT_UUID_BYTES_SIZE) {

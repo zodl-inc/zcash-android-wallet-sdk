@@ -37,3 +37,4 @@ mod share_tracking;
 mod share_tracking_driver;
 mod tree;
 mod util;
+mod wallet_access;

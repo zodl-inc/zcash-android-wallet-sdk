@@ -506,8 +506,10 @@ fn compute_plan(
     wallet: &Wallet,
     account: AccountUuid,
     store_conn: &mut Connection,
+    authority: &zcash_client_backend::data_api::spend_authority::SpendAuthority<AccountUuid>,
 ) -> anyhow::Result<(MigrationPlan, BlockHeight)> {
-    let backend = Backend::new(wallet, account, store_conn, *wallet.params())?;
+    let backend =
+        Backend::new(wallet, account, store_conn, *wallet.params())?.with_authority(authority);
     let migration_plan = engine::plan_migration_sized_with(
         &default_portfolio(),
         run_sizing_for(backend.is_keystone()),
@@ -572,12 +574,13 @@ fn plan_for(
     wallet: &Wallet,
     account: AccountUuid,
     store_conn: &mut Connection,
+    authority: &zcash_client_backend::data_api::spend_authority::SpendAuthority<AccountUuid>,
 ) -> anyhow::Result<(
     MigrationPlan,
     BlockHeight,
     crate::migration_plan_cache::PlanHandle,
 )> {
-    let (migration_plan, tip) = compute_plan(rng, network, wallet, account, store_conn)?;
+    let (migration_plan, tip) = compute_plan(rng, network, wallet, account, store_conn, authority)?;
     let handle = crate::migration_plan_cache::set(rng, account, migration_plan.clone());
     Ok((migration_plan, tip, handle))
 }
@@ -587,6 +590,7 @@ fn plan(
     db_data: JString,
     network_id: jint,
     account_uuid: JByteArray,
+    authority: &zcash_client_backend::data_api::spend_authority::SpendAuthority<AccountUuid>,
 ) -> anyhow::Result<(
     MigrationPlan,
     BlockHeight,
@@ -600,6 +604,7 @@ fn plan(
         &wallet,
         account,
         &mut store_conn,
+        authority,
     )
 }
 
@@ -619,6 +624,7 @@ struct CommitContext<'a> {
     account: AccountUuid,
     store_conn: &'a mut Connection,
     target: BlockHeight,
+    authority: &'a zcash_client_backend::data_api::spend_authority::SpendAuthority<AccountUuid>,
 }
 
 /// the cached plan that `plan_handle` identifies — erroring if no plan is cached or if a later
@@ -648,7 +654,13 @@ fn commit_or_reuse<R: CryptoRng>(
         account,
         store_conn,
         target,
+        authority,
     } = ctx;
+    crate::spend_authority::require_pool(
+        authority,
+        account,
+        zcash_protocol::PoolType::Shielded(zcash_protocol::ShieldedPool::Orchard),
+    )?;
     {
         let backend = Backend::new(wallet, account, &mut *store_conn, *wallet.params())?;
         if let Some(state) = backend
@@ -666,7 +678,8 @@ fn commit_or_reuse<R: CryptoRng>(
         }
     }
     let migration_plan = crate::migration_plan_cache::get(account, plan_handle)?;
-    let mut backend = Backend::new(wallet, account, store_conn, *wallet.params())?;
+    let mut backend =
+        Backend::new(wallet, account, store_conn, *wallet.params())?.with_authority(authority);
     let result = sign(network, target, &mut backend, &migration_plan, rng)?;
     crate::migration_plan_cache::clear(account);
     Ok(result)
@@ -1117,9 +1130,12 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     db_data: JString<'local>,
     network_id: jint,
     account_uuid: JByteArray<'local>,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jobject {
     let res = catch_unwind(&mut env, |env| {
-        let (migration_plan, _tip, plan_handle) = plan(env, db_data, network_id, account_uuid)?;
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
+        let (migration_plan, _tip, plan_handle) =
+            plan(env, db_data, network_id, account_uuid, &authority)?;
         Ok(encode_note_split_proposal(env, &migration_plan, plan_handle)?.into_raw())
     });
     unwrap_exc_or(&mut env, res, ptr::null_mut())
@@ -1135,9 +1151,12 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     network_id: jint,
     account_uuid: JByteArray<'local>,
     _include_residual: jboolean,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jobject {
     let res = catch_unwind(&mut env, |env| {
-        let (migration_plan, tip, plan_handle) = plan(env, db_data, network_id, account_uuid)?;
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
+        let (migration_plan, tip, plan_handle) =
+            plan(env, db_data, network_id, account_uuid, &authority)?;
         Ok(encode_migration_schedule(
             env,
             &migration_plan,
@@ -1170,10 +1189,13 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     network_id: jint,
     account_uuid: JByteArray<'local>,
     proposal_handle: jlong,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jobject {
     let res = catch_unwind(&mut env, |env| {
         let (_network, wallet, _store_conn) = open(system_rng(), env, db_data, network_id)?;
         let account = crate::account_id_from_jni(env, account_uuid)?;
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
+        crate::spend_authority::require_pool(&authority, account, PoolType::ORCHARD)?;
         let plan_handle = decode_plan_handle(proposal_handle)?;
         let migration_plan = crate::migration_plan_cache::get(account, plan_handle)?;
         let tip = wallet
@@ -1213,12 +1235,18 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     db_data: JString<'local>,
     network_id: jint,
     account_uuid: JByteArray<'local>,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jbyteArray {
     let res = catch_unwind(&mut env, |env| {
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
         let (network, mut wallet, _store_conn) = open(system_rng(), env, db_data, network_id)?;
         let account = crate::account_id_from_jni(env, account_uuid)?;
-        let proposal =
-            crate::migration_engine::propose_immediate_send_max(&network, &mut wallet, account)?;
+        let proposal = crate::migration_engine::propose_immediate_send_max(
+            &network,
+            &mut wallet,
+            account,
+            &authority,
+        )?;
         Ok(crate::utils::rust_bytes_to_java(
             env,
             zcash_client_backend::proto::proposal::Proposal::from_standard_proposal(&proposal)
@@ -1508,8 +1536,10 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     account_uuid: JByteArray<'local>,
     proposal_handle: jlong,
     usk: JByteArray<'local>,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jobject {
     let res = catch_unwind(&mut env, |env| {
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
         let (network, mut wallet, mut store_conn) = open(system_rng(), env, db_data, network_id)?;
         let account = crate::account_id_from_jni(env, account_uuid)?;
         let usk = crate::decode_usk(env, usk)?;
@@ -1522,6 +1552,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
                 account,
                 store_conn: &mut store_conn,
                 target,
+                authority: &authority,
             },
             decode_plan_handle(proposal_handle)?,
             |network, target, backend, migration_plan, rng| {
@@ -1529,7 +1560,8 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
                     network,
                     target,
                     backend,
-                    usk.orchard(),
+                    usk.orchard()
+                        .ok_or_else(|| anyhow!("Missing Orchard spending key component"))?,
                     migration_plan,
                     rng,
                     ReplanThreshold::DEFAULT,
@@ -2049,8 +2081,10 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     db_data: JString<'local>,
     network_id: jint,
     account_uuid: JByteArray<'local>,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jboolean {
     let res = catch_unwind(&mut env, |env| {
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
         // `note_split().crossing_values()` is the target `{1,2,5}×10ⁿ` denomination breakdown —
         // it's computed unconditionally whenever a migration is needed at all, so it's NEVER
         // empty and checking it here always returned true (confirmed live: this forced Kotlin's
@@ -2072,6 +2106,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
             &wallet,
             account,
             &mut store_conn,
+            &authority,
         )?;
         Ok(if migration_plan.preparation().transaction_count() > 0 {
             JNI_TRUE
@@ -2097,11 +2132,14 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     db_data: JString<'local>,
     network_id: jint,
     account_uuid: JByteArray<'local>,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jint {
     let res = catch_unwind(&mut env, |env| {
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
         let (network, wallet, mut store_conn) = open(system_rng(), env, db_data, network_id)?;
         let account = crate::account_id_from_jni(env, account_uuid)?;
-        let backend = Backend::new(&wallet, account, &mut store_conn, *wallet.params())?;
+        let backend = Backend::new(&wallet, account, &mut store_conn, *wallet.params())?
+            .with_authority(&authority);
         let mut rng = system_rng();
         let estimate = engine::estimate_migration_runs_sized_with(
             &default_portfolio(),
@@ -2226,8 +2264,10 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     account_uuid: JByteArray<'local>,
     proposal_handle: jlong,
     usk: JByteArray<'local>,
+    authority: jni::objects::JObjectArray<'local>,
 ) {
     let res = catch_unwind(&mut env, |env| {
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
         let (network, wallet, mut store_conn) = open(system_rng(), env, db_data, network_id)?;
         let account = crate::account_id_from_jni(env, account_uuid)?;
         let usk = crate::decode_usk(env, usk)?;
@@ -2246,6 +2286,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
                 account,
                 store_conn: &mut store_conn,
                 target,
+                authority: &authority,
             },
             decode_plan_handle(proposal_handle)?,
             |network, target, backend, migration_plan, rng| {
@@ -2253,7 +2294,8 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
                     network,
                     target,
                     backend,
-                    usk.orchard(),
+                    usk.orchard()
+                        .ok_or_else(|| anyhow!("Missing Orchard spending key component"))?,
                     migration_plan,
                     rng,
                     ReplanThreshold::DEFAULT,
@@ -2568,10 +2610,13 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     db_data: JString<'local>,
     network_id: jint,
     account_uuid: JByteArray<'local>,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jint {
     let res = catch_unwind(&mut env, |env| {
         let (_network, mut wallet, mut store_conn) = open(system_rng(), env, db_data, network_id)?;
         let account = crate::account_id_from_jni(env, account_uuid)?;
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
+        crate::spend_authority::require_pool(&authority, account, PoolType::ORCHARD)?;
         let target = target_height(&wallet)?;
 
         let (mut state, fvk) = {
@@ -2741,10 +2786,13 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     network_id: jint,
     account_uuid: JByteArray<'local>,
     estimated_tip: jlong,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jobject {
     let res = catch_unwind(&mut env, |env| {
         let (_network, wallet, mut store_conn) = open(system_rng(), env, db_data, network_id)?;
         let account = crate::account_id_from_jni(env, account_uuid)?;
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
+        crate::spend_authority::require_pool(&authority, account, PoolType::ORCHARD)?;
         let scanned_tip = target_height(&wallet)? - 1;
         let effective_tip = if estimated_tip >= 0 {
             std::cmp::max(scanned_tip, decode_tip_height(estimated_tip)?)
@@ -3453,9 +3501,12 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     network_id: jint,
     account_uuid: JByteArray<'local>,
     _include_residual: jboolean,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jobject {
     let res = catch_unwind(&mut env, |env| {
-        let (migration_plan, tip, plan_handle) = plan(env, db_data, network_id, account_uuid)?;
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
+        let (migration_plan, tip, plan_handle) =
+            plan(env, db_data, network_id, account_uuid, &authority)?;
         Ok(encode_migration_schedule(
             env,
             &migration_plan,
@@ -3493,10 +3544,13 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     db_data: JString<'local>,
     network_id: jint,
     account_uuid: JByteArray<'local>,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jint {
     let res = catch_unwind(&mut env, |env| {
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
         let (_network, mut wallet, _store_conn) = open(system_rng(), env, db_data, network_id)?;
         let account = crate::account_id_from_jni(env, account_uuid)?;
+        crate::spend_authority::require_pool(&authority, account, PoolType::ORCHARD)?;
         let target = target_height(&wallet)?;
 
         // Unfiltered: this must see (and re-lock) notes this same call already locked on a prior
@@ -3676,10 +3730,13 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     db_data: JString<'local>,
     network_id: jint,
     account_uuid: JByteArray<'local>,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jobject {
     let res = catch_unwind(&mut env, |env| {
         let (_network, wallet, mut store_conn) = open(system_rng(), env, db_data, network_id)?;
         let account = crate::account_id_from_jni(env, account_uuid)?;
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
+        crate::spend_authority::require_pool(&authority, account, PoolType::ORCHARD)?;
         let tip = target_height(&wallet)? - 1;
         let mut backend = Backend::new(&wallet, account, &mut store_conn, *wallet.params())?;
         let persisted = read_reconciled(&wallet, &mut backend)?;
@@ -3758,10 +3815,15 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     db_data: JString<'local>,
     network_id: jint,
     account_uuid: JByteArray<'local>,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jlong {
     let res = catch_unwind(&mut env, |env| {
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
         let (_network, wallet, _store_conn) = open(system_rng(), env, db_data, network_id)?;
         let account = crate::account_id_from_jni(env, account_uuid)?;
+        if !authority.authorizes_account_pool(&account, PoolType::ORCHARD) {
+            return Ok(0);
+        }
         let target = target_height(&wallet)?;
 
         let received = wallet
@@ -3828,8 +3890,10 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     network_id: jint,
     account_uuid: JByteArray<'local>,
     proposal_handle: jlong,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jbyteArray {
     let res = catch_unwind(&mut env, |env| {
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
         let (network, wallet, mut store_conn) = open(system_rng(), env, db_data, network_id)?;
         let account = crate::account_id_from_jni(env, account_uuid)?;
         let target = target_height(&wallet)?;
@@ -3841,6 +3905,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
                 account,
                 store_conn: &mut store_conn,
                 target,
+                authority: &authority,
             },
             decode_plan_handle(proposal_handle)?,
             |network, target, backend, migration_plan, rng| {
@@ -3892,10 +3957,13 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     network_id: jint,
     account_uuid: JByteArray<'local>,
     signed_pczt: JByteArray<'local>,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jobject {
     let res = catch_unwind(&mut env, |env| {
         let (_network, mut wallet, mut store_conn) = open(system_rng(), env, db_data, network_id)?;
         let account = crate::account_id_from_jni(env, account_uuid)?;
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
+        crate::spend_authority::require_pool(&authority, account, PoolType::ORCHARD)?;
         let signed_pczt_bytes = crate::utils::java_bytes_to_rust(env, &signed_pczt)?;
         let mut state = {
             let backend = Backend::new(&wallet, account, &mut store_conn, *wallet.params())?;
@@ -3960,8 +4028,10 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     network_id: jint,
     account_uuid: JByteArray<'local>,
     proposal_handle: jlong,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jobjectArray {
     let res = catch_unwind(&mut env, |env| {
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
         let (network, wallet, mut store_conn) = open(system_rng(), env, db_data, network_id)?;
         let account = crate::account_id_from_jni(env, account_uuid)?;
         // Mirrors `createUnsignedNoteSplitPcztNative`: no schedule fields cross the boundary —
@@ -3979,6 +4049,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
                 account,
                 store_conn: &mut store_conn,
                 target,
+                authority: &authority,
             },
             decode_plan_handle(proposal_handle)?,
             |network, target, backend, migration_plan, rng| {
@@ -4061,8 +4132,10 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     network_id: jint,
     account_uuid: JByteArray<'local>,
     proposal_handle: jlong,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jobjectArray {
     let res = catch_unwind(&mut env, |env| {
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
         let (network, wallet, mut store_conn) = open(system_rng(), env, db_data, network_id)?;
         let account = crate::account_id_from_jni(env, account_uuid)?;
         let target = target_height(&wallet)?;
@@ -4074,6 +4147,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
                 account,
                 store_conn: &mut store_conn,
                 target,
+                authority: &authority,
             },
             decode_plan_handle(proposal_handle)?,
             |network, target, backend, migration_plan, rng| {
@@ -4153,10 +4227,13 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     account_uuid: JByteArray<'local>,
     ids: JLongArray<'local>,
     pczt_bytes_list: JObjectArray<'local>,
+    authority: jni::objects::JObjectArray<'local>,
 ) {
     let res = catch_unwind(&mut env, |env| {
         let (_network, wallet, mut store_conn) = open(system_rng(), env, db_data, network_id)?;
         let account = crate::account_id_from_jni(env, account_uuid)?;
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
+        crate::spend_authority::require_pool(&authority, account, PoolType::ORCHARD)?;
         let count = env.get_array_length(&ids)?;
         // A `long[]` is read as a region rather than element-by-element: the ids are primitives,
         // not objects.
@@ -4432,6 +4509,7 @@ mod live_wallet_tests {
             &wallet,
             account,
             &mut store_conn,
+            &crate::spend_authority::all_derived_pools(account),
         )
         .expect("plan_for");
 
@@ -4526,19 +4604,23 @@ mod live_wallet_signing_tests {
             &wallet,
             account,
             &mut store_conn,
+            &crate::spend_authority::all_derived_pools(account),
         )
         .expect("plan_for");
         let target = tip + 1;
 
         let mut state = {
             let mut backend = Backend::new(&wallet, account, &mut store_conn, network)
+                .map(|backend| {
+                    backend.with_authority(&crate::spend_authority::all_derived_pools(account))
+                })
                 .expect("account exists for migration store");
             let mut rng = system_rng();
             engine::commit_preparation(
                 &network,
                 target,
                 &mut backend,
-                usk.orchard(),
+                usk.orchard().unwrap(),
                 &migration_plan,
                 &mut rng,
                 ReplanThreshold::DEFAULT,
@@ -4614,9 +4696,13 @@ mod live_wallet_signing_tests {
             .next()
             .expect("wallet has at least one account — restore/sync one first");
 
-        let proposal =
-            crate::migration_engine::propose_immediate_send_max(&network, &mut wallet, account)
-                .expect("propose_immediate_send_max");
+        let proposal = crate::migration_engine::propose_immediate_send_max(
+            &network,
+            &mut wallet,
+            account,
+            &crate::spend_authority::all_derived_pools(account),
+        )
+        .expect("propose_immediate_send_max");
 
         // Single step, single transaction — the whole point of send-max vs. the N-transfer
         // engine plan.
@@ -4687,6 +4773,7 @@ mod live_wallet_signing_tests {
             &wallet,
             account,
             &mut store_conn,
+            &crate::spend_authority::all_derived_pools(account),
         )
         .expect("plan_for");
         let target = tip + 1;
@@ -4695,6 +4782,9 @@ mod live_wallet_signing_tests {
         // (including the split) `AwaitingSignature` — nothing is signed by this call.
         let (mut state, unsigned) = {
             let mut backend = Backend::new(&wallet, account, &mut store_conn, network)
+                .map(|backend| {
+                    backend.with_authority(&crate::spend_authority::all_derived_pools(account))
+                })
                 .expect("account exists for migration store");
             let mut rng = system_rng();
             engine::build_preparation_unsigned(
@@ -4723,7 +4813,7 @@ mod live_wallet_signing_tests {
         // signed-but-unproven PCZT, still missing its witness/anchor — the same shape
         // `storeSignedNoteSplitPcztNative` receives back from Kotlin after a real Keystone round
         // trip.
-        let ask = orchard::keys::SpendAuthorizingKey::from(usk.orchard());
+        let ask = orchard::keys::SpendAuthorizingKey::from(usk.orchard().unwrap());
         let unsigned_pczt =
             pczt::Pczt::parse(&unsigned_split_bytes).expect("parse unsigned split pczt");
         let signed_pczt = zcash_pool_migration::build::sign_pczt(system_rng(), unsigned_pczt, &ask)
@@ -4877,11 +4967,15 @@ mod live_wallet_edge_case_tests {
             &wallet,
             account_a,
             &mut store_conn,
+            &crate::spend_authority::all_derived_pools(account_a),
         )
         .expect("plan_for account_a");
         let target = tip + 1;
         {
             let mut backend_a = Backend::new(&wallet, account_a, &mut store_conn, network)
+                .map(|backend| {
+                    backend.with_authority(&crate::spend_authority::all_derived_pools(account_a))
+                })
                 .expect("account exists for migration store");
             let mut rng = system_rng();
             engine::build_preparation_unsigned(
@@ -4951,11 +5045,15 @@ mod live_wallet_edge_case_tests {
             &wallet,
             account,
             &mut store_conn,
+            &crate::spend_authority::all_derived_pools(account),
         )
         .expect("plan_for");
         let target = tip + 1;
         let mut state = {
             let mut backend = Backend::new(&wallet, account, &mut store_conn, network)
+                .map(|backend| {
+                    backend.with_authority(&crate::spend_authority::all_derived_pools(account))
+                })
                 .expect("account exists for migration store");
             let mut rng = system_rng();
             let (state, _unsigned) = engine::build_preparation_unsigned(
@@ -5044,11 +5142,15 @@ mod live_wallet_edge_case_tests {
             &wallet,
             account,
             &mut store_conn,
+            &crate::spend_authority::all_derived_pools(account),
         )
         .expect("plan_for");
         let target = tip + 1;
         let mut state = {
             let mut backend = Backend::new(&wallet, account, &mut store_conn, network)
+                .map(|backend| {
+                    backend.with_authority(&crate::spend_authority::all_derived_pools(account))
+                })
                 .expect("account exists for migration store");
             let mut rng = system_rng();
             let (state, _unsigned) = engine::build_preparation_unsigned(
@@ -5115,6 +5217,7 @@ mod live_wallet_edge_case_tests {
             &wallet,
             account,
             &mut store_conn,
+            &crate::spend_authority::all_derived_pools(account),
         )
         .expect("plan_for");
         let target = tip + 1;
@@ -5122,6 +5225,7 @@ mod live_wallet_edge_case_tests {
         let (state1, unsigned1) = commit_or_reuse(
             &mut system_rng(),
             CommitContext {
+                authority: &crate::spend_authority::all_derived_pools(account),
                 network: &network,
                 wallet: &wallet,
                 account,
@@ -5145,6 +5249,7 @@ mod live_wallet_edge_case_tests {
             &wallet,
             account,
             &mut store_conn,
+            &crate::spend_authority::all_derived_pools(account),
         )
         .expect("re-plan after commit");
 
@@ -5154,6 +5259,7 @@ mod live_wallet_edge_case_tests {
         let (state2, unsigned2) = commit_or_reuse(
             &mut system_rng(),
             CommitContext {
+                authority: &crate::spend_authority::all_derived_pools(account),
                 network: &network,
                 wallet: &wallet,
                 account,
@@ -5211,6 +5317,7 @@ mod live_wallet_edge_case_tests {
             &wallet,
             account,
             &mut store_conn,
+            &crate::spend_authority::all_derived_pools(account),
         )
         .expect("first plan");
         let (_plan2, _tip2, current_handle) = plan_for(
@@ -5219,6 +5326,7 @@ mod live_wallet_edge_case_tests {
             &wallet,
             account,
             &mut store_conn,
+            &crate::spend_authority::all_derived_pools(account),
         )
         .expect("superseding plan");
         let target = tip + 1;
@@ -5226,6 +5334,7 @@ mod live_wallet_edge_case_tests {
         let err = commit_or_reuse(
             &mut system_rng(),
             CommitContext {
+                authority: &crate::spend_authority::all_derived_pools(account),
                 network: &network,
                 wallet: &wallet,
                 account,
@@ -5245,6 +5354,7 @@ mod live_wallet_edge_case_tests {
         let (_state, unsigned) = commit_or_reuse(
             &mut system_rng(),
             CommitContext {
+                authority: &crate::spend_authority::all_derived_pools(account),
                 network: &network,
                 wallet: &wallet,
                 account,
@@ -5285,11 +5395,15 @@ mod live_wallet_edge_case_tests {
             &wallet,
             account,
             &mut store_conn,
+            &crate::spend_authority::all_derived_pools(account),
         )
         .expect("plan_for");
         let target = tip + 1;
         {
             let mut backend = Backend::new(&wallet, account, &mut store_conn, network)
+                .map(|backend| {
+                    backend.with_authority(&crate::spend_authority::all_derived_pools(account))
+                })
                 .expect("account exists for migration store");
             let mut rng = system_rng();
             engine::build_preparation_unsigned(
@@ -5342,10 +5456,14 @@ mod live_wallet_edge_case_tests {
                 &wallet,
                 account,
                 &mut store_conn,
+                &crate::spend_authority::all_derived_pools(account),
             )
             .expect("plan_for");
             let target = tip + 1;
             let mut backend = Backend::new(&wallet, account, &mut store_conn, network)
+                .map(|backend| {
+                    backend.with_authority(&crate::spend_authority::all_derived_pools(account))
+                })
                 .expect("account exists for migration store");
             let mut rng = system_rng();
             let (state, _unsigned) = engine::build_preparation_unsigned(
@@ -5409,11 +5527,15 @@ mod live_wallet_edge_case_tests {
             &wallet,
             account,
             &mut store_conn,
+            &crate::spend_authority::all_derived_pools(account),
         )
         .expect("plan before commit");
         let target = target_height(&wallet).expect("target height");
         {
             let mut backend = Backend::new(&wallet, account, &mut store_conn, network)
+                .map(|backend| {
+                    backend.with_authority(&crate::spend_authority::all_derived_pools(account))
+                })
                 .expect("account exists for migration store");
             let mut rng = system_rng();
             engine::build_preparation_unsigned(
@@ -5433,6 +5555,7 @@ mod live_wallet_edge_case_tests {
             &wallet,
             account,
             &mut store_conn,
+            &crate::spend_authority::all_derived_pools(account),
         )
         .expect("plan_migration must remain callable after a migration is committed");
 
@@ -5468,6 +5591,7 @@ mod live_wallet_edge_case_tests {
             &wallet,
             account_b,
             &mut store_conn,
+            &crate::spend_authority::all_derived_pools(account_b),
         );
         let err = result.expect_err("an account with zero spendable Orchard notes must error");
         assert!(
@@ -5582,6 +5706,7 @@ mod next_due_transfer_tests {
             None,
             vec![[id as u8; 32]],
             None,
+            None, // orchard_change
         )
     }
 
@@ -5605,6 +5730,7 @@ mod next_due_transfer_tests {
             None,
             vec![[id as u8; 32]],
             None,
+            None, // orchard_change
         )
     }
 
@@ -5707,6 +5833,7 @@ mod next_due_transfer_tests {
             None,
             vec![[1u8; 32]],
             None,
+            None, // orchard_change
         );
         let mut signed_state = make_state(MigrationStatus::InProgress, vec![signed_tx]);
         assert!(
@@ -6042,6 +6169,7 @@ mod next_due_transfer_delegation_tests {
             Some(unsatisfiable),
             vec![[id as u8; 32]],
             None,
+            None, // orchard_change
         )
     }
 
@@ -6385,6 +6513,7 @@ mod record_transfer_result_tests {
             None,
             vec![[id as u8; 32]],
             None,
+            None, // orchard_change
         )
     }
 
@@ -6705,11 +6834,15 @@ mod reconcile_tests {
             &wallet,
             account,
             &mut store_conn,
+            &crate::spend_authority::all_derived_pools(account),
         )
         .expect("plan_for");
         let target = tip + 1;
         let mut state = {
             let mut backend = Backend::new(&wallet, account, &mut store_conn, network)
+                .map(|backend| {
+                    backend.with_authority(&crate::spend_authority::all_derived_pools(account))
+                })
                 .expect("account exists for migration store");
             let mut rng = system_rng();
             let (state, _unsigned) = engine::build_preparation_unsigned(
@@ -6972,6 +7105,7 @@ mod late_dependency_anchor_tests {
             None,
             vec![[id as u8; 32]],
             None,
+            None, // orchard_change
         )
     }
 
@@ -6999,6 +7133,7 @@ mod late_dependency_anchor_tests {
             None,
             vec![[id as u8; 32]],
             None,
+            None, // orchard_change
         )
     }
 
@@ -7555,6 +7690,7 @@ mod state_machine_trace_tests {
                         None,   // unsatisfiable
                         vec![], // spend_nullifiers
                         None,   // broadcast_failure_at
+                        None,   // orchard_change
                     )
                 })
                 .collect();
@@ -8084,6 +8220,7 @@ mod state_machine_trace_tests {
             )),
             vec![], // spend_nullifiers
             None,   // broadcast_failure_at
+            None,   // orchard_change
         );
 
         let mut state = MigrationState::from_parts(
@@ -8407,10 +8544,13 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     account_uuid: JByteArray<'local>,
     transfer_id: jlong,
     signed_pczt: JByteArray<'local>,
+    authority: jni::objects::JObjectArray<'local>,
 ) -> jboolean {
     let res = catch_unwind(&mut env, |env| {
         let (_network, wallet, mut store_conn) = open(system_rng(), env, db_data, network_id)?;
         let account = crate::account_id_from_jni(env, account_uuid)?;
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
+        crate::spend_authority::require_pool(&authority, account, PoolType::ORCHARD)?;
         let id = decode_transfer_id(transfer_id)?;
         let pczt_bytes = env.convert_byte_array(signed_pczt)?;
         let mut backend = Backend::new(&wallet, account, &mut store_conn, *wallet.params())?;
@@ -8589,6 +8729,7 @@ mod wallet_rewind_tests {
             None,
             vec![[7u8; 32]],
             None,
+            None, // orchard_change
         );
         MigrationState::from_parts(
             MigrationStatus::InProgress,

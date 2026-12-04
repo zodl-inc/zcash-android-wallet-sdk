@@ -5,6 +5,7 @@ import cash.z.ecc.android.sdk.internal.ext.requireNonNegative
 import cash.z.ecc.android.sdk.internal.ext.requireValidHeight
 import cash.z.ecc.android.sdk.internal.model.JniAccount
 import cash.z.ecc.android.sdk.internal.model.JniAccountKeyOverlap
+import cash.z.ecc.android.sdk.internal.model.JniAccountSpendAuthority
 import cash.z.ecc.android.sdk.internal.model.JniAccountUsk
 import cash.z.ecc.android.sdk.internal.model.JniBlockMeta
 import cash.z.ecc.android.sdk.internal.model.JniRewindResult
@@ -65,7 +66,7 @@ class FakeRustBackend(
         error("Intentionally not implemented yet.")
     }
 
-    override suspend fun getWalletSummary(): JniWalletSummary {
+    override suspend fun getWalletSummary(authority: Array<JniAccountSpendAuthority>): JniWalletSummary {
         error("Intentionally not implemented yet.")
     }
 
@@ -75,7 +76,10 @@ class FakeRustBackend(
 
     override suspend fun getLatestCacheHeight(): Long = metadata.maxOf { it.height }
 
-    override suspend fun getTotalTransparentBalance(address: String): Long {
+    override suspend fun getTotalTransparentBalance(
+        address: String,
+        authority: Array<JniAccountSpendAuthority>
+    ): Long {
         error("Intentionally not implemented yet.")
     }
 
@@ -122,7 +126,8 @@ class FakeRustBackend(
     override suspend fun proposeTransferFromUri(
         accountUuid: ByteArray,
         uri: String,
-        sizeBound: LongArray?
+        sizeBound: LongArray?,
+        authority: Array<JniAccountSpendAuthority>
     ): ProposalUnsafe {
         error("Intentionally not implemented yet.")
     }
@@ -132,12 +137,16 @@ class FakeRustBackend(
         to: String,
         value: Long,
         memo: ByteArray?,
-        sizeBound: LongArray?
+        sizeBound: LongArray?,
+        authority: Array<JniAccountSpendAuthority>
     ): ProposalUnsafe {
         error("Intentionally not implemented yet.")
     }
 
-    override suspend fun proposeOrchardToIronwoodMigration(accountUuid: ByteArray): ProposalUnsafe {
+    override suspend fun proposeOrchardToIronwoodMigration(
+        accountUuid: ByteArray,
+        authority: Array<JniAccountSpendAuthority>
+    ): ProposalUnsafe {
         error("Intentionally not implemented yet.")
     }
 
@@ -145,7 +154,8 @@ class FakeRustBackend(
         accountUuid: ByteArray,
         shieldingThreshold: Long,
         memo: ByteArray?,
-        transparentReceiver: String?
+        transparentReceiver: String?,
+        authority: Array<JniAccountSpendAuthority>
     ): ProposalUnsafe? {
         error("Intentionally not implemented yet.")
     }
@@ -154,7 +164,8 @@ class FakeRustBackend(
         accountUuid: ByteArray,
         to: String,
         memo: ByteArray?,
-        sizeBound: LongArray?
+        sizeBound: LongArray?,
+        authority: Array<JniAccountSpendAuthority>
     ): ProposalUnsafe {
         error("Intentionally not implemented yet.")
     }
@@ -163,7 +174,8 @@ class FakeRustBackend(
         proposal: ProposalUnsafe,
         unifiedSpendingKey: ByteArray,
         discardOvk: Boolean,
-        sizeBound: LongArray?
+        sizeBound: LongArray?,
+        authority: Array<JniAccountSpendAuthority>
     ): List<ByteArray> {
         error("Intentionally not implemented yet.")
     }
@@ -175,7 +187,8 @@ class FakeRustBackend(
     override suspend fun createPcztFromProposal(
         accountUuid: ByteArray,
         proposal: ProposalUnsafe,
-        sizeBound: LongArray?
+        sizeBound: LongArray?,
+        authority: Array<JniAccountSpendAuthority>
     ): ByteArray {
         error("Intentionally not implemented yet.")
     }

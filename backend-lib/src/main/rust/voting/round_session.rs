@@ -30,8 +30,13 @@ use super::*;
 use crate::ohttp_config::installed_third_party_hosts;
 use crate::ohttp_hosts::HostLists;
 
+use super::wallet_access::AuthorizedVotingWalletOpener;
 use tor_rtcompat::{PreferredRuntime, ToplevelBlockOn};
+use zcash_client_backend::data_api::spend_authority::SpendAuthority;
+use zcash_client_sqlite::AccountUuid;
 use zeroize::Zeroizing;
+
+type AuthorizedPipeline = Arc<voting::DelegationPipeline<AuthorizedVotingWalletOpener>>;
 
 use voting::{
     BallotIntent, ChainAdvancePolicy, ChainSubmissionClientConfig, ChainSubmissionControl,
@@ -160,8 +165,7 @@ pub(super) struct RoundSessionHandle {
     // instead of constructing (and re-validating against the wallet DB) a
     // redundant second one. Populated the first time `runRoundNative` is
     // called with non-null `delegation_inputs`; `None` until then.
-    delegation_pipeline:
-        Mutex<Option<Arc<voting::DelegationPipeline<voting::SqliteWalletDbOpener>>>>,
+    delegation_pipeline: Mutex<Option<(AuthorizedPipeline, SpendAuthority<AccountUuid>)>>,
 }
 
 static NEXT_SESSION_HANDLE: AtomicI64 = AtomicI64::new(1);
@@ -184,12 +188,19 @@ impl RoundSessionHandle {
     /// on why the same instance is reused rather than rebuilt.
     pub(super) fn cached_delegation_pipeline(
         &self,
-    ) -> anyhow::Result<Option<Arc<voting::DelegationPipeline<voting::SqliteWalletDbOpener>>>> {
-        Ok(self
+        authority: &SpendAuthority<AccountUuid>,
+    ) -> anyhow::Result<Option<AuthorizedPipeline>> {
+        let mut cached = self
             .delegation_pipeline
             .lock()
-            .map_err(|_| anyhow!("round session delegation pipeline mutex poisoned"))?
-            .clone())
+            .map_err(|_| anyhow!("round session delegation pipeline mutex poisoned"))?;
+        if cached
+            .as_ref()
+            .is_some_and(|(_, held)| held.accounts() != authority.accounts())
+        {
+            *cached = None;
+        }
+        Ok(cached.as_ref().map(|(pipeline, _)| Arc::clone(pipeline)))
     }
 }
 
@@ -810,9 +821,13 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_VotingRustBackend_run
     tor_runtime: jlong,
     delegation_inputs: JObject<'local>,
     progress_listener: JObject<'local>,
+    authority: JObjectArray<'local>,
 ) -> jobject {
     let res = catch_unwind(&mut env, |env| {
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
         let session = session_from_handle(session_handle)?;
+        // Drop a pipeline built under another declaration before any cached stage can be reused.
+        session.cached_delegation_pipeline(&authority)?;
         let reporter = round_drive_reporter_from_callback(env, &progress_listener)?;
 
         let delegation = if delegation_inputs.is_null() {
@@ -829,12 +844,13 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_VotingRustBackend_run
                         .ohttp_lists
                         .as_deref()
                         .map(|lists| (lists, session.network)),
+                    &authority,
                 )?;
             *session
                 .delegation_pipeline
                 .lock()
                 .map_err(|_| anyhow!("round session delegation pipeline mutex poisoned"))? =
-                Some(pipeline);
+                Some((pipeline, authority.clone()));
             Some(step_inputs)
         };
 

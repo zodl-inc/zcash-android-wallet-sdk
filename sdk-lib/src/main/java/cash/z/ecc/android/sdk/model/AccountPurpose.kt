@@ -1,8 +1,14 @@
+@file:Suppress("DEPRECATION")
+
 package cash.z.ecc.android.sdk.model
 
 /**
- * An enumeration used to control what information is tracked by the wallet for notes received by a given account
+ * Legacy import metadata carrying an optional ZIP 32 derivation.
+ *
+ * Neither variant grants or denies signing capability. Declare current capabilities through
+ * [SpendAuthorityProvider]; the database tracks received funds independently of this metadata.
  */
+@Deprecated("Import purpose does not establish spend authority. Supply a SpendAuthorityProvider.")
 sealed class AccountPurpose {
     /**
      * Constant value that uniquely identifies this enum across FFI
@@ -10,7 +16,7 @@ sealed class AccountPurpose {
     abstract val value: Int
 
     /**
-     * For spending accounts, the wallet will track information needed to spend received notes
+     * Supplies optional derivation metadata for an imported account; this does not authorize spending.
      *
      * The seed fingerprint and account index together are the account's ZIP 32 derivation, which the
      * wallet stamps on the PCZTs it creates so that an external signer can recognize its keys. Pass
@@ -38,7 +44,7 @@ sealed class AccountPurpose {
     }
 
     /**
-     * For view-only accounts, the wallet will not track spend information
+     * Imports without derivation metadata; this does not prohibit a later explicit authority declaration.
      */
     data object ViewOnly : AccountPurpose() {
         override val value = 1

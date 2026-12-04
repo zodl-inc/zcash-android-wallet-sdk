@@ -27,11 +27,14 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::wallet_access::AuthorizedVotingWalletOpener;
 use ff::PrimeField;
 use pasta_curves::pallas;
 use prost::Message as _;
 use rand::CryptoRng;
+use zcash_client_backend::data_api::spend_authority::SpendAuthority;
 use zcash_client_backend::proto::service::TreeState;
+use zcash_client_sqlite::AccountUuid;
 
 use super::db::{VotingDbHandle, db_from_handle};
 use super::helpers::*;
@@ -99,7 +102,11 @@ impl<R: CryptoRng + Send> SpendAuthSigner for SeedSpendAuthSigner<R> {
                 message: format!("failed to derive USK from seed: {e}"),
             }
         })?;
-        let ask = orchard::keys::SpendAuthorizingKey::from(usk.orchard());
+        let ask = orchard::keys::SpendAuthorizingKey::from(usk.orchard().ok_or_else(|| {
+            VotingError::InvalidInput {
+                message: "Missing Orchard spending key component".to_string(),
+            }
+        })?);
         let alpha = Option::<pallas::Scalar>::from(pallas::Scalar::from_repr(request.alpha))
             .ok_or_else(|| VotingError::InvalidInput {
                 message: "delegation signing request alpha is not a canonical scalar".to_string(),
@@ -125,7 +132,8 @@ fn build_pipeline(
     anchor_tree_state: &[u8],
     round_params: VotingRoundParams,
     hotkey: Option<VotingHotkey>,
-) -> anyhow::Result<Arc<DelegationPipeline<SqliteWalletDbOpener>>> {
+    authority: &SpendAuthority<AccountUuid>,
+) -> anyhow::Result<Arc<DelegationPipeline<AuthorizedVotingWalletOpener>>> {
     let tree_state = TreeState::decode(anchor_tree_state)
         .map_err(|e| anyhow!("decode anchor TreeState: {}", e))?;
     // Empty round_name resolves to round_params.vote_round_id inside
@@ -137,7 +145,14 @@ fn build_pipeline(
     let lwd =
         DelegationLwdInputs::from_anchor_tree_state(db.network, round_params, "", &tree_state)
             .map_err(|e| anyhow!("DelegationLwdInputs::from_anchor_tree_state: {}", e))?;
-    let wallet = SqliteWalletDbOpener::new(wallet_db_path, db.network);
+    let account = AccountUuid::from_uuid(
+        uuid::Uuid::parse_str(account_uuid).map_err(|_| anyhow!("Invalid voting account UUID"))?,
+    );
+    let wallet = AuthorizedVotingWalletOpener::new(
+        SqliteWalletDbOpener::new(wallet_db_path, db.network),
+        account,
+        authority,
+    );
     let voting_db = Arc::new(
         db.scoped(&db.wallet_id())
             .map_err(|e| anyhow!("VotingDb::scoped: {}", e))?,
@@ -213,11 +228,12 @@ pub(super) fn ensure_round_from_jni(
     };
     let pipeline = build_pipeline(
         &db,
-        "",                    // unused: ensure_round never opens the wallet.
-        "unused-account-uuid", // unused: ensure_round never reads the account.
+        "",                                     // unused: ensure_round never opens the wallet.
+        "00000000-0000-0000-0000-000000000000", // ensure_round never reads the account.
         anchor_tree_state,
         round_params,
         None, // unused: ensure_round never calls self.hotkey().
+        &SpendAuthority::none(),
     )?;
     pipeline
         .ensure_round()
@@ -256,10 +272,15 @@ pub(super) fn build_delegation_step_inputs_and_pipeline(
     pir_layout: PirLayout,
     transport: Arc<dyn voting::Transport>,
     signer: DelegationSigner,
+    authority: &SpendAuthority<AccountUuid>,
 ) -> anyhow::Result<(
     DelegationStepInputs,
-    Arc<DelegationPipeline<SqliteWalletDbOpener>>,
+    Arc<DelegationPipeline<AuthorizedVotingWalletOpener>>,
 )> {
+    let account = AccountUuid::from_uuid(
+        uuid::Uuid::parse_str(account_uuid).map_err(|_| anyhow!("Invalid voting account UUID"))?,
+    );
+    crate::spend_authority::require_pool(authority, account, zcash_protocol::PoolType::IRONWOOD)?;
     let pipeline = build_pipeline(
         db,
         wallet_db_path,
@@ -267,6 +288,7 @@ pub(super) fn build_delegation_step_inputs_and_pipeline(
         anchor_tree_state,
         round_params,
         hotkey,
+        authority,
     )?;
     let pir = PirFleet::new(pir_endpoints, pir_layout, transport)
         .map_err(|e| anyhow!("PirFleet::new: {}", e))?;
@@ -465,9 +487,10 @@ pub(super) fn delegation_step_inputs_from_jni(
     round_id: &str,
     transport: Arc<dyn voting::Transport>,
     ohttp: Option<(&crate::ohttp_hosts::HostLists, voting::types::Network)>,
+    authority: &SpendAuthority<AccountUuid>,
 ) -> anyhow::Result<(
     DelegationStepInputs,
-    Arc<DelegationPipeline<SqliteWalletDbOpener>>,
+    Arc<DelegationPipeline<AuthorizedVotingWalletOpener>>,
 )> {
     let decoded = decode_delegation_inputs(env, obj)?;
     // A session on the OHTTP route reaches the PIR endpoints the gateway's host list carries, and no
@@ -505,6 +528,7 @@ pub(super) fn delegation_step_inputs_from_jni(
         decoded.pir_layout,
         transport,
         signer,
+        authority,
     )
 }
 
@@ -553,7 +577,7 @@ mod tests {
         let sig = signer.sign(request).expect("signing succeeds");
         assert_ne!(sig, [0u8; 64]);
 
-        let ask = orchard::keys::SpendAuthorizingKey::from(usk.orchard());
+        let ask = orchard::keys::SpendAuthorizingKey::from(usk.orchard().unwrap());
         let rsk = ask.randomize(&alpha);
         let rk = VerificationKey::<SpendAuth>::from(&rsk);
         rk.verify(

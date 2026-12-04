@@ -28,6 +28,7 @@ import cash.z.ecc.android.sdk.model.Pczt
 import cash.z.ecc.android.sdk.model.Proposal
 import cash.z.ecc.android.sdk.model.RecipientAddress
 import cash.z.ecc.android.sdk.model.SingleUseTransparentAddress
+import cash.z.ecc.android.sdk.model.SpendAuthority
 import cash.z.ecc.android.sdk.model.TransactionSizeBound
 import cash.z.ecc.android.sdk.model.UnifiedAddressRequest
 import cash.z.ecc.android.sdk.model.UnifiedFullViewingKey
@@ -37,6 +38,11 @@ import cash.z.ecc.android.sdk.model.ZcashNetwork
 
 @Suppress("TooManyFunctions")
 internal interface TypesafeBackend {
+    val authorityProvider: cash.z.ecc.android.sdk.model.SpendAuthorityProvider
+        get() =
+            cash.z.ecc.android.sdk.model
+                .SpendAuthorityProvider { cash.z.ecc.android.sdk.model.SpendAuthority.NONE }
+
     val backend: Backend
 
     val network: ZcashNetwork
@@ -319,6 +325,9 @@ internal interface TypesafeBackend {
      */
     @Throws(RuntimeException::class)
     suspend fun getWalletSummary(): WalletSummary?
+
+    /** Reads with exactly this declaration; publication must validate the same captured snapshot. */
+    suspend fun getWalletSummary(authority: SpendAuthority): WalletSummary?
 
     /**
      * @throws RuntimeException as a common indicator of the operation failure

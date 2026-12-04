@@ -1,5 +1,7 @@
 package cash.z.ecc.android.sdk.model
 
+import cash.z.ecc.android.sdk.internal.model.JniPoolBalance
+
 /**
  * Data structure to hold the balance of the wallet. This is what is received on the balance channel.
  *
@@ -20,21 +22,34 @@ package cash.z.ecc.android.sdk.model
  * displayed total add [locked] themselves (see `GetBalancePoolsUseCase` in the app repo).
  * Defaults to zero — populated by both `encode_account_balance` (mainline JNI) and
  * `slipstream/summary.rs`'s `wallet_summary_object` (Slipstream's own separate JNI surface).
+ * @param watchOnly Value not authorized by the declared signing capabilities, regardless of confirmation state.
  */
 data class WalletBalance(
     val available: Zatoshi,
     val changePending: Zatoshi,
     val valuePending: Zatoshi,
     val locked: Zatoshi = Zatoshi(0),
+    val watchOnly: Zatoshi = Zatoshi(0),
 ) {
     /**
      * The current total balance is calculated as a sum of [available], [changePending],
-     * and [valuePending]. Deliberately excludes [locked] — see its kdoc.
+     * [valuePending], and [watchOnly]. Deliberately excludes [locked].
      */
-    val total = available + changePending + valuePending
+    val total = available + changePending + valuePending + watchOnly
 
     /**
-     * The current pending balance is calculated as the difference between [total] and [available] balances.
+     * Value awaiting confirmations or witnesses. Excludes [watchOnly] and [locked].
      */
-    val pending = total - available
+    val pending = changePending + valuePending
+
+    companion object {
+        internal fun new(jni: JniPoolBalance): WalletBalance =
+            WalletBalance(
+                Zatoshi(jni.available),
+                Zatoshi(jni.changePending),
+                Zatoshi(jni.valuePending),
+                Zatoshi(jni.locked),
+                Zatoshi(jni.watchOnly)
+            )
+    }
 }

@@ -9,6 +9,7 @@ import cash.z.ecc.android.sdk.WalletInitMode
 import cash.z.ecc.android.sdk.eraseSdkCardWallet
 import cash.z.ecc.android.sdk.model.AccountCreateSetup
 import cash.z.ecc.android.sdk.model.BlockHeight
+import cash.z.ecc.android.sdk.model.SpendAuthorityProvider
 import cash.z.ecc.android.sdk.model.ZcashNetwork
 import co.electriccoin.lightwallet.client.model.LightWalletEndpoint
 
@@ -29,6 +30,7 @@ private object DefaultEngineFactory : SynchronizerEngineFactory {
         isTorEnabled: Boolean,
         isExchangeRateEnabled: Boolean,
         ohttpClientTraceIdPrefix: String?,
+        spendAuthorityProvider: SpendAuthorityProvider,
     ): CloseableSynchronizer =
         Synchronizer.new(
             context = context,
@@ -39,7 +41,8 @@ private object DefaultEngineFactory : SynchronizerEngineFactory {
             walletInitMode = walletInitMode,
             isTorEnabled = isTorEnabled,
             isExchangeRateEnabled = isExchangeRateEnabled,
-            ohttpClientTraceIdPrefix = ohttpClientTraceIdPrefix
+            ohttpClientTraceIdPrefix = ohttpClientTraceIdPrefix,
+            spendAuthorityProvider = spendAuthorityProvider
         )
 
     /**

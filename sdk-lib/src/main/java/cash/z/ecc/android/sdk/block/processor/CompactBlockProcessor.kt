@@ -30,6 +30,7 @@ import cash.z.ecc.android.sdk.exception.LightWalletException
 import cash.z.ecc.android.sdk.ext.ZcashSdk.MAX_BACKOFF_INTERVAL
 import cash.z.ecc.android.sdk.ext.ZcashSdk.POLL_INTERVAL
 import cash.z.ecc.android.sdk.ext.ZcashSdk.POLL_INTERVAL_SHORT
+import cash.z.ecc.android.sdk.internal.AuthorityBalanceGate
 import cash.z.ecc.android.sdk.internal.SaplingParamFetcher
 import cash.z.ecc.android.sdk.internal.Twig
 import cash.z.ecc.android.sdk.internal.TypesafeBackend
@@ -76,6 +77,7 @@ import cash.z.ecc.android.sdk.model.FirstClassByteArray
 import cash.z.ecc.android.sdk.model.PercentDecimal
 import cash.z.ecc.android.sdk.model.RawTransaction
 import cash.z.ecc.android.sdk.model.SdkFlags
+import cash.z.ecc.android.sdk.model.SpendAuthority
 import cash.z.ecc.android.sdk.model.TransactionId
 import cash.z.ecc.android.sdk.model.TransactionSubmitResult
 import cash.z.ecc.android.sdk.model.UnifiedAddressRequest
@@ -148,7 +150,10 @@ class CompactBlockProcessor internal constructor(
     private val sdkFlags: SdkFlags,
     private val saplingParamFetcher: SaplingParamFetcher,
     private val pendingSubmitPlanStore: PendingSubmitPlanStore,
-    private val submitPlanExecutor: SubmitPlanExecutor
+    private val submitPlanExecutor: SubmitPlanExecutor,
+    authorityProvider: cash.z.ecc.android.sdk.model.SpendAuthorityProvider =
+        cash.z.ecc.android.sdk.model
+            .SpendAuthorityProvider { cash.z.ecc.android.sdk.model.SpendAuthority.NONE }
 ) {
     /**
      * Callback for any non-trivial errors that occur while processing compact blocks.
@@ -213,6 +218,10 @@ class CompactBlockProcessor internal constructor(
     private val _networkHeight = MutableStateFlow<BlockHeight?>(null)
     private val _fullyScannedHeight = MutableStateFlow<BlockHeight?>(null)
     internal val walletBalances = MutableStateFlow<Map<AccountUuid, AccountBalance>?>(null)
+    private val balanceGate = AuthorityBalanceGate(authorityProvider)
+
+    internal fun observeAuthority(scope: kotlinx.coroutines.CoroutineScope) =
+        balanceGate.observe(scope) { refreshWalletSummary() }
 
     private val processingMutex = Mutex()
 
@@ -901,7 +910,7 @@ class CompactBlockProcessor internal constructor(
      * Update the latest balances using the given wallet summary, and transmit this information
      * into the related internal flow.
      */
-    internal suspend fun updateAllBalances(summary: WalletSummary) {
+    internal fun updateAllBalances(summary: WalletSummary) {
         // We only allow stored transparent balance to be shielded, and we do so with
         // a zero-conf transaction, so treat all unshielded balance as available.
         Twig.debug { "Updating balances" }
@@ -915,14 +924,19 @@ class CompactBlockProcessor internal constructor(
      * @return the next subtree index to fetch.
      */
     internal suspend fun refreshWalletSummary(): Triple<UInt, UInt, UInt> {
-        when (val result = getWalletSummary(backend)) {
+        val read = balanceGate.capture()
+        when (val result = getWalletSummary(backend, read.authority)) {
             is GetWalletSummaryResult.Success -> {
                 val scanProgress = result.walletSummary.scanProgress
                 val recoveryProgress = result.walletSummary.recoveryProgress
                 Twig.info { "Progress from rust: scan progress: $scanProgress, recovery progress: $recoveryProgress" }
-                setProgress(scanProgress, recoveryProgress)
-                setFullyScannedHeight(result.walletSummary.fullyScannedHeight)
-                updateAllBalances(result.walletSummary)
+                val published =
+                    balanceGate.publish(read) {
+                        updateAllBalances(result.walletSummary)
+                        setProgress(scanProgress, recoveryProgress)
+                        setFullyScannedHeight(result.walletSummary.fullyScannedHeight)
+                    }
+                if (!published) return Triple(UInt.MIN_VALUE, UInt.MIN_VALUE, UInt.MIN_VALUE)
                 return Triple(
                     result.walletSummary.nextSaplingSubtreeIndex,
                     result.walletSummary.nextOrchardSubtreeIndex,
@@ -1624,9 +1638,12 @@ class CompactBlockProcessor internal constructor(
      * @return the latest wallet summary calculated by the Rust layer and wrapped in [GetWalletSummaryResult]
      */
     @VisibleForTesting
-    internal suspend fun getWalletSummary(backend: TypesafeBackend): GetWalletSummaryResult =
+    internal suspend fun getWalletSummary(
+        backend: TypesafeBackend,
+        authority: SpendAuthority
+    ): GetWalletSummaryResult =
         runCatching {
-            backend.getWalletSummary()
+            backend.getWalletSummary(authority)
         }.onSuccess {
             Twig.verbose { "Successfully called getWalletSummary with result: $it" }
         }.onFailure {

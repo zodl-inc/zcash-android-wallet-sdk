@@ -19,16 +19,13 @@ use pczt_ledger::{
     viewing::{AccountViewingKeys, TransparentAccountKey},
 };
 use tracing::debug;
-use transparent::{
-    address::TransparentAddress,
-    keys::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope},
-    pczt::Bip32Derivation,
-};
+use transparent::{address::TransparentAddress, pczt::Bip32Derivation};
 use zcash_client_backend::{
     data_api::{Account, WalletRead, wallet::SignerView, wallet::redact_pczt_for_signer},
     wallet::TransparentAddressSource,
 };
 use zcash_client_sqlite::AccountUuid;
+use zcash_keys::keys::transparent::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope};
 
 use super::error::LedgerError;
 use crate::is_ledger_key_source;

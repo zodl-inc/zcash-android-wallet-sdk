@@ -3,6 +3,7 @@ package cash.z.ecc.android.sdk.internal.jni
 import androidx.annotation.Keep
 import androidx.annotation.VisibleForTesting
 import cash.z.ecc.android.sdk.internal.SdkDispatchers
+import cash.z.ecc.android.sdk.internal.model.JniAccountSpendAuthority
 import cash.z.ecc.android.sdk.internal.model.voting.JniBundleSetupResult
 import cash.z.ecc.android.sdk.internal.model.voting.JniDelegationInputs
 import cash.z.ecc.android.sdk.internal.model.voting.JniDelegationPirPrecomputeResult
@@ -77,7 +78,9 @@ private const val SCHEDULED_SHARE_SUBMIT_AT_ENTROPY_BYTES = 32
             "— use cash.z.ecc.android.sdk.VotingSdk instead. See this class's doc comment.",
     level = DeprecationLevel.ERROR
 )
-class VotingRustBackend private constructor() {
+class VotingRustBackend private constructor(
+    private val authoritySnapshot: () -> Array<JniAccountSpendAuthority>
+) {
     @Throws(RuntimeException::class)
     suspend fun computeShareNullifier(
         voteCommitment: ByteArray,
@@ -163,7 +166,7 @@ class VotingRustBackend private constructor() {
         accountUuidBytes: ByteArray
     ): Array<JniNoteInfo> =
         withContext(SdkDispatchers.DATABASE_IO) {
-            getWalletNotesNative(walletDbPath, snapshotHeight, networkId, accountUuidBytes)
+            getWalletNotesNative(walletDbPath, snapshotHeight, networkId, accountUuidBytes, authoritySnapshot())
                 ?: error("getWalletNotes returned null")
         }
 
@@ -293,13 +296,14 @@ class VotingRustBackend private constructor() {
                 check(dbHandle != 0L) {
                     "openVotingDb failed for dbPath=$dbPath"
                 }
-                VotingDb(dbHandle)
+                VotingDb(dbHandle, authoritySnapshot)
             }
         }
 
     @Suppress("TooManyFunctions", "LongParameterList")
     class VotingDb internal constructor(
-        private var dbHandle: Long?
+        private var dbHandle: Long?,
+        private val authoritySnapshot: () -> Array<JniAccountSpendAuthority>
     ) {
         private val accessMutex = Mutex()
 
@@ -642,7 +646,7 @@ class VotingRustBackend private constructor() {
                     check(sessionHandle != 0L) {
                         "openRoundSession failed for roundId=$roundId"
                     }
-                    RoundSession(sessionHandle, dbHandle = handle)
+                    RoundSession(sessionHandle, dbHandle = handle, authoritySnapshot = authoritySnapshot)
                 }
             }
 
@@ -673,7 +677,8 @@ class VotingRustBackend private constructor() {
     @Suppress("TooManyFunctions")
     class RoundSession internal constructor(
         private var sessionHandle: Long?,
-        val dbHandle: Long
+        val dbHandle: Long,
+        private val authoritySnapshot: () -> Array<JniAccountSpendAuthority>
     ) {
         // [cancel] is meant to run concurrently with an in-flight [runRound] (that's the whole
         // point -- see [close]'s doc comment), so unlike [VotingDb]'s accessMutex this can't
@@ -778,7 +783,9 @@ class VotingRustBackend private constructor() {
             progressListener: RoundDriveProgressListener? = null
         ): JniRoundRunReport? =
             try {
-                withHandle { handle -> runRoundNative(handle, torRuntime, delegationInputs, progressListener) }
+                withHandle { handle ->
+                    runRoundNative(handle, torRuntime, delegationInputs, progressListener, authoritySnapshot())
+                }
             } finally {
                 delegationInputs?.softwareSeed?.fill(0)
                 delegationInputs?.hotkeySecret?.fill(0)
@@ -792,7 +799,7 @@ class VotingRustBackend private constructor() {
         @Throws(RuntimeException::class)
         suspend fun getKeystoneSigningRequests(bundleIndices: IntArray): Array<JniKeystoneSigningRequest> =
             withHandle { handle ->
-                getKeystoneSigningRequestsNative(handle, bundleIndices)
+                getKeystoneSigningRequestsNative(handle, bundleIndices, authoritySnapshot())
                     ?: error("getKeystoneSigningRequests returned null")
             }
 
@@ -974,10 +981,12 @@ class VotingRustBackend private constructor() {
         // The factory is part of the deprecated surface; suppressing here only lets the
         // class construct itself, and does not reopen it to callers.
         @Suppress("DEPRECATION_ERROR")
-        suspend fun new(): VotingRustBackend {
+        suspend fun new(
+            authoritySnapshot: () -> Array<JniAccountSpendAuthority> = { emptyArray() }
+        ): VotingRustBackend {
             RustBackend.loadLibrary()
 
-            return VotingRustBackend()
+            return VotingRustBackend(authoritySnapshot)
         }
 
         @JvmStatic
@@ -1019,7 +1028,8 @@ class VotingRustBackend private constructor() {
             walletDbPath: String,
             snapshotHeight: Long,
             networkId: Int,
-            accountUuidBytes: ByteArray
+            accountUuidBytes: ByteArray,
+            authority: Array<JniAccountSpendAuthority>
         ): Array<JniNoteInfo>?
 
         @JvmStatic
@@ -1298,14 +1308,16 @@ class VotingRustBackend private constructor() {
             sessionHandle: Long,
             torRuntime: Long,
             delegationInputs: JniDelegationInputs?,
-            progressListener: RoundDriveProgressListener?
+            progressListener: RoundDriveProgressListener?,
+            authority: Array<JniAccountSpendAuthority>
         ): JniRoundRunReport?
 
         @JvmStatic
         @Throws(RuntimeException::class)
         private external fun getKeystoneSigningRequestsNative(
             sessionHandle: Long,
-            bundleIndices: IntArray
+            bundleIndices: IntArray,
+            authority: Array<JniAccountSpendAuthority>
         ): Array<JniKeystoneSigningRequest>?
     }
 }

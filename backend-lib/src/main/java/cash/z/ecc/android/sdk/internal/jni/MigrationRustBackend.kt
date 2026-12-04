@@ -4,6 +4,7 @@ package cash.z.ecc.android.sdk.internal.jni
 
 import androidx.annotation.Keep
 import cash.z.ecc.android.sdk.internal.SdkDispatchers
+import cash.z.ecc.android.sdk.internal.model.JniAccountSpendAuthority
 import cash.z.ecc.android.sdk.internal.model.migration.JniDueTransferResult
 import cash.z.ecc.android.sdk.internal.model.migration.JniKeystoneBatchDecodeResult
 import cash.z.ecc.android.sdk.internal.model.migration.JniKeystoneBatchSignedPczts
@@ -27,7 +28,9 @@ import kotlinx.coroutines.withContext
  */
 @Keep
 @Suppress("TooManyFunctions")
-class MigrationRustBackend private constructor() {
+class MigrationRustBackend private constructor(
+    private val authoritySnapshot: () -> Array<JniAccountSpendAuthority>
+) {
     @Throws(RuntimeException::class)
     suspend fun migrationState(
         dbDataPath: String,
@@ -72,7 +75,7 @@ class MigrationRustBackend private constructor() {
         accountUuidBytes: ByteArray
     ): Boolean =
         withContext(SdkDispatchers.DATABASE_IO) {
-            isNoteSplitNeededNative(dbDataPath, networkId, accountUuidBytes)
+            isNoteSplitNeededNative(dbDataPath, networkId, accountUuidBytes, authoritySnapshot())
         }
 
     @Throws(RuntimeException::class)
@@ -82,7 +85,7 @@ class MigrationRustBackend private constructor() {
         accountUuidBytes: ByteArray
     ): Int =
         withContext(SdkDispatchers.DATABASE_IO) {
-            estimateMigrationRunCountNative(dbDataPath, networkId, accountUuidBytes)
+            estimateMigrationRunCountNative(dbDataPath, networkId, accountUuidBytes, authoritySnapshot())
         }
 
     /**
@@ -97,7 +100,7 @@ class MigrationRustBackend private constructor() {
         accountUuidBytes: ByteArray
     ): Int =
         withContext(SdkDispatchers.DATABASE_IO) {
-            lockRemainingOrchardBalanceNative(dbDataPath, networkId, accountUuidBytes)
+            lockRemainingOrchardBalanceNative(dbDataPath, networkId, accountUuidBytes, authoritySnapshot())
         }
 
     /**
@@ -232,7 +235,7 @@ class MigrationRustBackend private constructor() {
         accountUuidBytes: ByteArray
     ): JniNoteSplitProposal =
         withContext(SdkDispatchers.DATABASE_IO) {
-            prepareNoteSplitNative(dbDataPath, networkId, accountUuidBytes)
+            prepareNoteSplitNative(dbDataPath, networkId, accountUuidBytes, authoritySnapshot())
                 ?: error("prepareNoteSplit returned null")
         }
 
@@ -256,7 +259,8 @@ class MigrationRustBackend private constructor() {
                 networkId,
                 accountUuidBytes,
                 proposalHandle,
-                usk
+                usk,
+                authoritySnapshot()
             ) ?: error("signNoteSplit returned null")
         }
 
@@ -313,7 +317,13 @@ class MigrationRustBackend private constructor() {
         includeResidual: Boolean
     ): JniMigrationSchedule =
         withContext(SdkDispatchers.DATABASE_IO) {
-            proposeMigrationTransfersNative(dbDataPath, networkId, accountUuidBytes, includeResidual)
+            proposeMigrationTransfersNative(
+                dbDataPath,
+                networkId,
+                accountUuidBytes,
+                includeResidual,
+                authoritySnapshot()
+            )
                 ?: error("proposeMigrationTransfers returned null")
         }
 
@@ -337,7 +347,8 @@ class MigrationRustBackend private constructor() {
                 dbDataPath,
                 networkId,
                 accountUuidBytes,
-                proposalHandle
+                proposalHandle,
+                authoritySnapshot()
             ) ?: error("proposeMigrationTransfersFromSplit returned null")
         }
 
@@ -355,7 +366,7 @@ class MigrationRustBackend private constructor() {
         accountUuidBytes: ByteArray
     ): ByteArray =
         withContext(SdkDispatchers.DATABASE_IO) {
-            proposeImmediateSendMaxNative(dbDataPath, networkId, accountUuidBytes)
+            proposeImmediateSendMaxNative(dbDataPath, networkId, accountUuidBytes, authoritySnapshot())
         }
 
     /**
@@ -377,7 +388,8 @@ class MigrationRustBackend private constructor() {
             networkId,
             accountUuidBytes,
             proposalHandle,
-            usk
+            usk,
+            authoritySnapshot()
         )
     }
 
@@ -388,7 +400,7 @@ class MigrationRustBackend private constructor() {
         accountUuidBytes: ByteArray
     ): Int =
         withContext(SdkDispatchers.DATABASE_IO) {
-            finalizeReadyTransfersNative(dbDataPath, networkId, accountUuidBytes)
+            finalizeReadyTransfersNative(dbDataPath, networkId, accountUuidBytes, authoritySnapshot())
         }
 
     @Throws(RuntimeException::class)
@@ -399,7 +411,7 @@ class MigrationRustBackend private constructor() {
         estimatedTip: Long
     ): JniDueTransferResult =
         withContext(SdkDispatchers.DATABASE_IO) {
-            nextDueTransferNative(dbDataPath, networkId, accountUuidBytes, estimatedTip)
+            nextDueTransferNative(dbDataPath, networkId, accountUuidBytes, estimatedTip, authoritySnapshot())
         }
 
     /**
@@ -462,7 +474,7 @@ class MigrationRustBackend private constructor() {
         signedPczt: ByteArray
     ): Boolean =
         withContext(SdkDispatchers.DATABASE_IO) {
-            applySignatureNative(dbDataPath, networkId, accountUuidBytes, transferId, signedPczt)
+            applySignatureNative(dbDataPath, networkId, accountUuidBytes, transferId, signedPczt, authoritySnapshot())
         }
 
     /**
@@ -488,7 +500,13 @@ class MigrationRustBackend private constructor() {
         includeResidual: Boolean
     ): JniMigrationSchedule =
         withContext(SdkDispatchers.DATABASE_IO) {
-            restartCurrentMigrationStepNative(dbDataPath, networkId, accountUuidBytes, includeResidual)
+            restartCurrentMigrationStepNative(
+                dbDataPath,
+                networkId,
+                accountUuidBytes,
+                includeResidual,
+                authoritySnapshot()
+            )
                 ?: error("restartCurrentMigrationStep returned null")
         }
 
@@ -503,7 +521,7 @@ class MigrationRustBackend private constructor() {
         accountUuidBytes: ByteArray
     ): JniTransferProposal? =
         withContext(SdkDispatchers.DATABASE_IO) {
-            pendingTransferProposalNative(dbDataPath, networkId, accountUuidBytes)
+            pendingTransferProposalNative(dbDataPath, networkId, accountUuidBytes, authoritySnapshot())
         }
 
     /**
@@ -535,7 +553,7 @@ class MigrationRustBackend private constructor() {
         accountUuidBytes: ByteArray
     ): Long =
         withContext(SdkDispatchers.DATABASE_IO) {
-            migratableOrchardTotalNative(dbDataPath, networkId, accountUuidBytes)
+            migratableOrchardTotalNative(dbDataPath, networkId, accountUuidBytes, authoritySnapshot())
         }
 
     /**
@@ -565,7 +583,13 @@ class MigrationRustBackend private constructor() {
         proposalHandle: Long
     ): ByteArray =
         withContext(SdkDispatchers.DATABASE_IO) {
-            createUnsignedNoteSplitPcztNative(dbDataPath, networkId, accountUuidBytes, proposalHandle)
+            createUnsignedNoteSplitPcztNative(
+                dbDataPath,
+                networkId,
+                accountUuidBytes,
+                proposalHandle,
+                authoritySnapshot()
+            )
                 ?: error("createUnsignedNoteSplitPczt returned null")
         }
 
@@ -577,7 +601,7 @@ class MigrationRustBackend private constructor() {
         signedPczt: ByteArray
     ): JniPreparedTransfer =
         withContext(SdkDispatchers.DATABASE_IO) {
-            storeSignedNoteSplitPcztNative(dbDataPath, networkId, accountUuidBytes, signedPczt)
+            storeSignedNoteSplitPcztNative(dbDataPath, networkId, accountUuidBytes, signedPczt, authoritySnapshot())
                 ?: error("storeSignedNoteSplitPczt returned null")
         }
 
@@ -598,7 +622,8 @@ class MigrationRustBackend private constructor() {
                 dbDataPath,
                 networkId,
                 accountUuidBytes,
-                proposalHandle
+                proposalHandle,
+                authoritySnapshot()
             ) ?: error("createUnsignedTransferPczts returned null")
         }
 
@@ -615,7 +640,7 @@ class MigrationRustBackend private constructor() {
         ids: LongArray,
         pcztBytesList: Array<ByteArray>
     ) = withContext(SdkDispatchers.DATABASE_IO) {
-        storeSignedSchedulePcztsNative(dbDataPath, networkId, accountUuidBytes, ids, pcztBytesList)
+        storeSignedSchedulePcztsNative(dbDataPath, networkId, accountUuidBytes, ids, pcztBytesList, authoritySnapshot())
     }
 
     /**
@@ -635,6 +660,7 @@ class MigrationRustBackend private constructor() {
                 networkId,
                 accountUuidBytes,
                 proposalHandle,
+                authoritySnapshot(),
             )?.toList() ?: error("createUnsignedPreparationPczts returned null")
         }
 
@@ -719,10 +745,12 @@ class MigrationRustBackend private constructor() {
         }
 
     companion object {
-        suspend fun new(): MigrationRustBackend {
+        suspend fun new(
+            authoritySnapshot: () -> Array<JniAccountSpendAuthority> = { emptyArray() }
+        ): MigrationRustBackend {
             RustBackend.loadLibrary()
 
-            return MigrationRustBackend()
+            return MigrationRustBackend(authoritySnapshot)
         }
 
         @JvmStatic
@@ -754,7 +782,8 @@ class MigrationRustBackend private constructor() {
         private external fun isNoteSplitNeededNative(
             dbDataPath: String,
             networkId: Int,
-            accountUuidBytes: ByteArray
+            accountUuidBytes: ByteArray,
+            authority: Array<JniAccountSpendAuthority>
         ): Boolean
 
         @JvmStatic
@@ -762,7 +791,8 @@ class MigrationRustBackend private constructor() {
         private external fun estimateMigrationRunCountNative(
             dbDataPath: String,
             networkId: Int,
-            accountUuidBytes: ByteArray
+            accountUuidBytes: ByteArray,
+            authority: Array<JniAccountSpendAuthority>
         ): Int
 
         @JvmStatic
@@ -770,7 +800,8 @@ class MigrationRustBackend private constructor() {
         private external fun lockRemainingOrchardBalanceNative(
             dbDataPath: String,
             networkId: Int,
-            accountUuidBytes: ByteArray
+            accountUuidBytes: ByteArray,
+            authority: Array<JniAccountSpendAuthority>
         ): Int
 
         @JvmStatic
@@ -843,7 +874,8 @@ class MigrationRustBackend private constructor() {
         private external fun prepareNoteSplitNative(
             dbDataPath: String,
             networkId: Int,
-            accountUuidBytes: ByteArray
+            accountUuidBytes: ByteArray,
+            authority: Array<JniAccountSpendAuthority>
         ): JniNoteSplitProposal?
 
         @JvmStatic
@@ -853,7 +885,8 @@ class MigrationRustBackend private constructor() {
             networkId: Int,
             accountUuidBytes: ByteArray,
             proposalHandle: Long,
-            usk: ByteArray
+            usk: ByteArray,
+            authority: Array<JniAccountSpendAuthority>
         ): JniPreparedTransfer?
 
         @JvmStatic
@@ -884,7 +917,8 @@ class MigrationRustBackend private constructor() {
             dbDataPath: String,
             networkId: Int,
             accountUuidBytes: ByteArray,
-            includeResidual: Boolean
+            includeResidual: Boolean,
+            authority: Array<JniAccountSpendAuthority>
         ): JniMigrationSchedule?
 
         @JvmStatic
@@ -893,7 +927,8 @@ class MigrationRustBackend private constructor() {
             dbDataPath: String,
             networkId: Int,
             accountUuidBytes: ByteArray,
-            proposalHandle: Long
+            proposalHandle: Long,
+            authority: Array<JniAccountSpendAuthority>
         ): JniMigrationSchedule?
 
         @JvmStatic
@@ -901,7 +936,8 @@ class MigrationRustBackend private constructor() {
         private external fun proposeImmediateSendMaxNative(
             dbDataPath: String,
             networkId: Int,
-            accountUuidBytes: ByteArray
+            accountUuidBytes: ByteArray,
+            authority: Array<JniAccountSpendAuthority>
         ): ByteArray
 
         @JvmStatic
@@ -911,7 +947,8 @@ class MigrationRustBackend private constructor() {
             networkId: Int,
             accountUuidBytes: ByteArray,
             proposalHandle: Long,
-            usk: ByteArray
+            usk: ByteArray,
+            authority: Array<JniAccountSpendAuthority>
         )
 
         @JvmStatic
@@ -919,7 +956,8 @@ class MigrationRustBackend private constructor() {
         private external fun finalizeReadyTransfersNative(
             dbDataPath: String,
             networkId: Int,
-            accountUuidBytes: ByteArray
+            accountUuidBytes: ByteArray,
+            authority: Array<JniAccountSpendAuthority>
         ): Int
 
         @JvmStatic
@@ -928,7 +966,8 @@ class MigrationRustBackend private constructor() {
             dbDataPath: String,
             networkId: Int,
             accountUuidBytes: ByteArray,
-            estimatedTip: Long
+            estimatedTip: Long,
+            authority: Array<JniAccountSpendAuthority>
         ): JniDueTransferResult
 
         @JvmStatic
@@ -955,7 +994,8 @@ class MigrationRustBackend private constructor() {
             networkId: Int,
             accountUuidBytes: ByteArray,
             transferId: Long,
-            signedPczt: ByteArray
+            signedPczt: ByteArray,
+            authority: Array<JniAccountSpendAuthority>
         ): Boolean
 
         @JvmStatic
@@ -984,7 +1024,8 @@ class MigrationRustBackend private constructor() {
             dbDataPath: String,
             networkId: Int,
             accountUuidBytes: ByteArray,
-            includeResidual: Boolean
+            includeResidual: Boolean,
+            authority: Array<JniAccountSpendAuthority>
         ): JniMigrationSchedule?
 
         @JvmStatic
@@ -996,7 +1037,8 @@ class MigrationRustBackend private constructor() {
         private external fun migratableOrchardTotalNative(
             dbDataPath: String,
             networkId: Int,
-            accountUuidBytes: ByteArray
+            accountUuidBytes: ByteArray,
+            authority: Array<JniAccountSpendAuthority>
         ): Long
 
         @JvmStatic
@@ -1011,7 +1053,8 @@ class MigrationRustBackend private constructor() {
         private external fun pendingTransferProposalNative(
             dbDataPath: String,
             networkId: Int,
-            accountUuidBytes: ByteArray
+            accountUuidBytes: ByteArray,
+            authority: Array<JniAccountSpendAuthority>
         ): JniTransferProposal?
 
         @JvmStatic
@@ -1020,7 +1063,8 @@ class MigrationRustBackend private constructor() {
             dbDataPath: String,
             networkId: Int,
             accountUuidBytes: ByteArray,
-            proposalHandle: Long
+            proposalHandle: Long,
+            authority: Array<JniAccountSpendAuthority>
         ): ByteArray?
 
         @JvmStatic
@@ -1029,7 +1073,8 @@ class MigrationRustBackend private constructor() {
             dbDataPath: String,
             networkId: Int,
             accountUuidBytes: ByteArray,
-            signedPczt: ByteArray
+            signedPczt: ByteArray,
+            authority: Array<JniAccountSpendAuthority>
         ): JniPreparedTransfer?
 
         @JvmStatic
@@ -1038,7 +1083,8 @@ class MigrationRustBackend private constructor() {
             dbDataPath: String,
             networkId: Int,
             accountUuidBytes: ByteArray,
-            proposalHandle: Long
+            proposalHandle: Long,
+            authority: Array<JniAccountSpendAuthority>
         ): Array<JniUnsignedTransferPczt>?
 
         @JvmStatic
@@ -1048,6 +1094,7 @@ class MigrationRustBackend private constructor() {
             networkId: Int,
             accountUuidBytes: ByteArray,
             proposalHandle: Long,
+            authority: Array<JniAccountSpendAuthority>,
         ): Array<JniUnsignedPreparationPczt>?
 
         @JvmStatic
@@ -1057,7 +1104,8 @@ class MigrationRustBackend private constructor() {
             networkId: Int,
             accountUuidBytes: ByteArray,
             ids: LongArray,
-            pcztBytesList: Array<ByteArray>
+            pcztBytesList: Array<ByteArray>,
+            authority: Array<JniAccountSpendAuthority>
         )
 
         @JvmStatic

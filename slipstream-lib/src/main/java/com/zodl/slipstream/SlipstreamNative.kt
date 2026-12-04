@@ -3,6 +3,7 @@
 package com.zodl.slipstream
 
 import cash.z.ecc.android.sdk.internal.jni.RustBackend
+import cash.z.ecc.android.sdk.internal.model.JniAccountSpendAuthority
 import com.zodl.slipstream.model.SlipstreamEvent
 import com.zodl.slipstream.model.SlipstreamRawTransaction
 import com.zodl.slipstream.model.SlipstreamRestoreAnchor
@@ -128,7 +129,8 @@ internal object SlipstreamNative {
         handle: Long,
         trustedConfirmations: Int,
         untrustedConfirmations: Int,
-        allowZeroConfShielding: Boolean
+        allowZeroConfShielding: Boolean,
+        authority: Array<JniAccountSpendAuthority>
     ): SlipstreamWalletSummary?
 
     /** `notifyTxChange`: host poke after the host stored a just-broadcast transaction. */

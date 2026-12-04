@@ -332,15 +332,19 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_VotingRustBackend_get
     _: JClass<'local>,
     session_handle: jlong,
     bundle_indices: JIntArray<'local>,
+    authority: JObjectArray<'local>,
 ) -> jobjectArray {
     let res = catch_unwind(&mut env, |env| {
+        let authority = crate::spend_authority::from_jni(env, &authority)?;
         let session = super::round_session::session_from_handle(session_handle)?;
-        let pipeline = session.cached_delegation_pipeline()?.ok_or_else(|| {
-            anyhow!(
-                "no delegation pipeline cached on this session; call runRoundNative with \
+        let pipeline = session
+            .cached_delegation_pipeline(&authority)?
+            .ok_or_else(|| {
+                anyhow!(
+                    "no delegation pipeline cached on this session; call runRoundNative with \
                  non-null delegation_inputs before requesting Keystone signing requests"
-            )
-        })?;
+                )
+            })?;
         let indices = java_int_array(env, &bundle_indices, "bundle_indices")?;
         let requests = indices
             .into_iter()

@@ -33,9 +33,8 @@ ohttp-trace = ["slipstream-core?/client-trace"]
 [dependencies]
 # Zcash dependencies
 
-# The NU7 pre-release generation: orchard 0.16 with the `=`-pinned librustzcash pre-releases
-# below, the same generation `slipstream-core` 0.4.0-pre.2 and the pinned `zcash_voting` are
-# built against. Everything here resolves from crates.io; no orchard [patch] entry is needed.
+# The wallet crates resolve from the shared immutable librustzcash source in
+# [patch.crates-io]. Orchard 0.16 resolves from crates.io.
 #
 # `unstable-voting-circuits` is not requested here, but it IS enabled in the built graph:
 # re-enabling shielded voting brings it back transitively, because `zcash_voting` and its
@@ -51,7 +50,7 @@ pczt = { version = "=0.10.0", features = ["prover", "orchard", "sapling", "signe
 sapling = { package = "sapling-crypto", version = "0.9", default-features = false }
 bls12_381 = "0.9"
 jubjub = "0.11"
-transparent = { package = "zcash_transparent", version = "=0.11.0", default-features = false }
+transparent = { package = "zcash_transparent", version = "=0.12.0", default-features = false }
 zcash_address = "=0.14.0"
 zcash_client_backend = { version = "=0.25.0", features = [
     "orchard",
@@ -64,7 +63,7 @@ zcash_client_backend = { version = "=0.25.0", features = [
 zcash_client_sqlite = { version = "=0.23.0", features = ["orchard", "transparent-inputs", "unstable", "serde"] }
 zcash_keys = "=0.17.0"
 zcash_note_encryption = "0.5.1"
-zcash_primitives = "=0.31.0"
+zcash_primitives = "=0.31.1"
 zcash_proofs = "=0.31.0"
 zcash_protocol = "=0.11.0"
 zcash_script = "0.6"
@@ -204,9 +203,8 @@ xz2 = { version = "0.1", features = ["static"] }
 # and a network-triggerable vote-tree-sync panic fix. See this crate's own CHANGELOG for
 # the full 4.0.0-through-5.1.0 history if re-pinning again later.
 #
-# 5.3.0 is built on the NU7 librustzcash generation, from crates.io; there is no `[patch.crates-io]` entry for it.
-# It replaces 5.2.0-rc.2, which only accepted NU6.3 and so rejected the note selection for any round whose snapshot
-# is after NU7 activation ("zcash voting only supports Ironwood / NU6.3 shielded voting notes").
+# 5.3.0 retains NU7/Ironwood voting support on the lrz backend. The immutable compatibility
+# patch below handles optional spending-key components and keeps NU8 inactive on regtest.
 zcash_voting = { version = "=5.3.0", default-features = false, features = ["lrz"] }
 
 # The delegation-submission signing recipe (voting/delegation.rs) derives the account
@@ -327,6 +325,9 @@ crate-type = ["staticlib", "cdylib"]
 [workspace]
 
 [patch.crates-io]
+pczt_ledger = { git = "https://github.com/zodl-inc/pczt-ledger", rev = "095a32456cd20d7824f0d7bf34a480013a601af3" }
+zodl-slipstream = { git = "https://github.com/zodl-inc/slipstream", rev = "b664460a1348a19b06f705e494de1df19479a0c7" }
+zcash_voting = { git = "https://github.com/nullcopy/zcash_voting", rev = "16f66fecded1e9476690ac00f375baf74edbdcfb" }
 # DO NOT ALTER THIS COMMENT
 #
 # This section is left in place to ensure that development against in-progress
@@ -347,25 +348,22 @@ crate-type = ["staticlib", "cdylib"]
 #zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "REPLACE_ME" }
 #zip321 = { git = "https://github.com/zcash/librustzcash", rev = "REPLACE_ME" }
 
-# Tor hotfix: librustzcash 0.25.0 (branch michal/zcb-0.25.0-arti-0.44) moved to Arti 0.44 (zodl-slipstream
-# comes from crates.io). Arti 0.43's guard sampler
-# returns no guards while the Tor consensus omits its bandwidth-weights line, so Tor never builds a
-# circuit. Every librustzcash crate in the graph is pinned to the same revision, because they
-# depend on each other by path. Remove these pins once a librustzcash release ships Arti 0.44 or later.
-equihash = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
-f4jumble = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
-pczt = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
-zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
-zcash_client_backend = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
-zcash_client_sqlite = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
-zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
-zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
-zcash_pool_migration = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
-zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
-zcash_proofs = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
-zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
-zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
-zip321 = { git = "https://github.com/zcash/librustzcash", rev = "9a3ffd33a8cd05be03d3fddceeeb571cb3208b61" }
+# Explicit spend-authority APIs with the Arti 0.44 guard-sampling fix retained.
+# All wallet crates use this immutable source so their public types unify.
+equihash = { git = "https://github.com/nullcopy/librustzcash", rev = "a5353bb4a7eec3b50e90a20f441690b925d5e59e" }
+f4jumble = { git = "https://github.com/nullcopy/librustzcash", rev = "a5353bb4a7eec3b50e90a20f441690b925d5e59e" }
+pczt = { git = "https://github.com/nullcopy/librustzcash", rev = "a5353bb4a7eec3b50e90a20f441690b925d5e59e" }
+zcash_address = { git = "https://github.com/nullcopy/librustzcash", rev = "a5353bb4a7eec3b50e90a20f441690b925d5e59e" }
+zcash_client_backend = { git = "https://github.com/nullcopy/librustzcash", rev = "a5353bb4a7eec3b50e90a20f441690b925d5e59e" }
+zcash_client_sqlite = { git = "https://github.com/nullcopy/librustzcash", rev = "a5353bb4a7eec3b50e90a20f441690b925d5e59e" }
+zcash_encoding = { git = "https://github.com/nullcopy/librustzcash", rev = "a5353bb4a7eec3b50e90a20f441690b925d5e59e" }
+zcash_keys = { git = "https://github.com/nullcopy/librustzcash", rev = "a5353bb4a7eec3b50e90a20f441690b925d5e59e" }
+zcash_pool_migration = { git = "https://github.com/nullcopy/librustzcash", rev = "a5353bb4a7eec3b50e90a20f441690b925d5e59e" }
+zcash_primitives = { git = "https://github.com/nullcopy/librustzcash", rev = "a5353bb4a7eec3b50e90a20f441690b925d5e59e" }
+zcash_proofs = { git = "https://github.com/nullcopy/librustzcash", rev = "a5353bb4a7eec3b50e90a20f441690b925d5e59e" }
+zcash_protocol = { git = "https://github.com/nullcopy/librustzcash", rev = "a5353bb4a7eec3b50e90a20f441690b925d5e59e" }
+zcash_transparent = { git = "https://github.com/nullcopy/librustzcash", rev = "a5353bb4a7eec3b50e90a20f441690b925d5e59e" }
+zip321 = { git = "https://github.com/nullcopy/librustzcash", rev = "a5353bb4a7eec3b50e90a20f441690b925d5e59e" }
 
 # The Ledger tests build the Orchard proving key once, to extract and verify a proof-bearing
 # transaction a device signed. Key generation synthesizes the Orchard circuit, which takes minutes

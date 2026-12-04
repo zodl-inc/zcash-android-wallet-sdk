@@ -7,6 +7,61 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `SpendAuthority`, `AccountSpendAuthority`, `SpendAuthorityProvider`, and
+  `MutableSpendAuthorityProvider` declare signing capabilities without passing spending keys.
+  Missing accounts and pools grant no authority. Derived-pool declarations do not authorize
+  standalone transparent keys or scripts. Custom mutable providers must override
+  `SpendAuthorityProvider.updates` to signal on collection and after changes, and serialize
+  updates and snapshots on the provider's monitor;
+  `MutableSpendAuthorityProvider` handles both. Static providers need no changes.
+- `WalletBalance.watchOnly` reports funds outside the declared signing capabilities.
+  It is included in `total`, but not in `available` or `pending`; `total` still excludes
+  `locked`. `AccountBalance.unshieldedPoolBalance` and `scriptBalances` expose disjoint
+  transparent and standalone-script buckets. `unshielded` remains the inclusive aggregate;
+  do not add the breakdown to it again.
+
+### Changed
+- `Synchronizer.new`/`newBlocking`, `SlipstreamSynchronizer.new`, `WalletCoordinator`,
+  `OrchardMigrationSdk.new`, and `VotingSdk.new` accept `spendAuthorityProvider`.
+  Share one provider across these APIs for a wallet. The default authorizes nothing:
+  existing Kotlin factory call sites still compile, but must declare each account's supported pools to
+  obtain spendable balances or create spending proposals. Viewing keys, account purpose,
+  and derivation metadata no longer imply spending capability. Update the provider when
+  signer availability changes; each operation retains its captured snapshot.
+  Both synchronizers refresh published balances after mutable-provider updates even while
+  stopped, and discard results captured before a newer authority generation.
+  Java factory callers must supply the new provider argument explicitly.
+- `Synchronizer.createProposedTransactions` and `createPcztFromProposal` require the
+  current provider to authorize the saved proposal's actual input pools for its account.
+  Supplying a spending key does not override this SDK policy; an unsigned PCZT is also gated.
+  Revoke a required account or input pool to prevent subsequent creation calls. Changes to
+  unrelated accounts and output-only pools do not invalidate the proposal.
+- Balance constructors append fields with Kotlin defaults: `WalletBalance.watchOnly`,
+  `AccountBalance.unshieldedPoolBalance`/`scriptBalances`, `SlipstreamPoolBalance.watchOnlyValue`,
+  and `SlipstreamAccountBalance.unshieldedPoolBalance`/`scriptBalances`. Java callers constructing
+  these models directly must supply those final arguments; reading existing properties needs no edit.
+- `AccountPurpose` is deprecated. `AccountImportSetup.purpose` remains accepted as legacy
+  metadata and grants no authority. Declare capabilities through `SpendAuthorityProvider`
+  instead; optional seed fingerprint and account index must be supplied together.
+- Voting note selection, delegation preparation, and cached signing requests require
+  declared Ironwood capability for the selected account. A capability change invalidates
+  cached delegation pipelines; drive delegation again before requesting signatures.
+- Slipstream's pool-agnostic recovery balance is reported in `orchard.watchOnlyValue`,
+  not `orchard.spendableValue`; it does not establish pool-specific spendability.
+- `GiftCardRedeemer.Balance.pending` includes shielded value awaiting a balance refresh
+  under the card's explicit signing-capability declaration, as well as confirmations and
+  witnesses. Such funds are reported as pending, not as an empty or immediately redeemable card.
+
+### Fixed
+- Balance queries and publication use the same captured signing-capability declaration,
+  including custom providers that change away from and back to that declaration during a read.
+  No call-site edits are needed.
+- Slipstream balance refreshes cannot recreate an erased wallet after the synchronizer closes.
+  No call-site edits are needed.
+- `Synchronizer` accepts anchor-recovery scan ranges, allowing usable spending anchors
+  to be restored after rewinds, account imports, and chain-tip advances. No call-site edits are needed.
+
 ## [8.2.0] - 2026-11-30
 
 ### Added

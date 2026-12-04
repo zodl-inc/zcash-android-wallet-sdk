@@ -296,6 +296,24 @@ class GiftCardRedeemerTest {
         )
     }
 
+    /** An unclassified recovery net or a stale capability snapshot does not make a card empty. */
+    @Test
+    fun aCardAwaitingAnAuthorizedSummaryIsPendingRatherThanEmptyOrSpendable() {
+        val balance =
+            AccountBalance(
+                pool(),
+                pool().copy(watchOnly = Zatoshi(100_000), locked = Zatoshi(50_000)),
+                pool(),
+                Zatoshi(0)
+            )
+        assertEquals(
+            GiftCardRedeemer.Status.Pending(
+                GiftCardRedeemer.Balance(Zatoshi(100_000), Zatoshi(0), Zatoshi(100_000))
+            ),
+            balance.toGiftCardBalance().toStatus()
+        )
+    }
+
     /** Dust that is spendable now plus funds still confirming is pending: wait for them. */
     @Test
     fun aCardHoldingNoMoreThanTheFeeIsEmptyAndOneAboveItIsReady() {

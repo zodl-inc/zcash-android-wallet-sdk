@@ -107,6 +107,9 @@ pub(crate) fn propose<DbT, P>(
     params: &P,
     account: <DbT as InputSource>::AccountId,
     request: SendMaxRequest,
+    authority: &zcash_client_backend::data_api::spend_authority::SpendAuthority<
+        <DbT as InputSource>::AccountId,
+    >,
 ) -> Result<SendMaxProposal<<DbT as InputSource>::NoteRef>, ProposalRejection>
 where
     DbT: WalletWrite + InputSource<Error = <DbT as WalletRead>::Error>,
@@ -126,6 +129,7 @@ where
         send_max_confirmations_policy(),
         &LockedInputPolicy::Exclude,
         None,
+        authority,
     )
     .map_err(classify)?;
 

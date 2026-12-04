@@ -7,6 +7,12 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `SpendAuthority`, `AccountSpendAuthority`, `SpendAuthorityProvider`, and
+  `MutableSpendAuthorityProvider` declare signing capabilities without passing spending keys.
+  Missing accounts and pools grant no authority. Derived-pool declarations do not authorize
+  standalone transparent keys or scripts.
+
 ## [8.2.0] - 2026-11-30
 
 ### Added

@@ -65,13 +65,17 @@ jobs:
         with:
           cargo-app-id: ${{ secrets.CARGO_PRIVATE_APP_ID }}
           cargo-app-private-key: ${{ secrets.CARGO_PRIVATE_APP_KEY }}
-          rust-cache: true
+          # A published artifact is always built from source: no Rust or Gradle build-output
+          # cache from another run is restored (a poisoned cache must not reach Maven Central).
+          rust-cache: false
+          release-build: true
       # Build the release artifact with Rust dependencies (requires cargo app credentials
-      # for private git dependencies). Warm-cache builds complete in <30 minutes.
+      # for private git dependencies). Builds from source, without build caches: the 4 Rust
+      # ABIs take about 35 minutes on a cold runner.
       # The library carries no OHTTP configuration (the app passes it in at runtime), so no
       # OHTTP value is involved: this job needs only the Maven and Cargo App secrets.
       - name: Build release
-        timeout-minutes: 30
+        timeout-minutes: 75
         run: |
           ./gradlew :backend-lib:assembleRelease
       # The library carries no OHTTP endpoint (the app passes it in at runtime). Fails the release if a
@@ -111,6 +115,8 @@ jobs:
       # publishToMavenCentral runs the cargoBuild tasks again (they have no up-to-date check), which
       # does not fit in 8 minutes (the step timed out on 2026-11-09).
       - name: Deploy to Maven Central
+        # cargo reuses this job's own target directory from "Build release" (same environment),
+        # so the rebuild is short; the margin covers a full rebuild should the environment differ.
         timeout-minutes: 45
         env:
           ORG_GRADLE_PROJECT_IS_SNAPSHOT: false
